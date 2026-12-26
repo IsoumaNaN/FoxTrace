@@ -1,5 +1,5 @@
 # FoxTrace Native Windows Release Build Configuration
-# Matches stock Firefox / Camoucat optimization parity (cross+full LTO, PGO, Rust SIMD).
+# Uses cross+thin LTO (parallel across CPU cores), Win64 PGO, and Rust SIMD.
 
 ac_add_options --enable-application=browser
 ac_add_options --with-app-name=foxtrace
@@ -21,7 +21,7 @@ ac_add_options --allow-addon-sideload
 ac_add_options --with-unsigned-addon-scopes=app,system
 ac_add_options --enable-bootstrap
 
-ac_add_options --enable-lto=cross,full
+ac_add_options --enable-lto=cross,thin
 ac_add_options --enable-rust-simd
 
 export MOZILLA_OFFICIAL=1

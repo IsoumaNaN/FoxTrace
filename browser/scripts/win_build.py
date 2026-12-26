@@ -3,7 +3,7 @@
 
 Supports:
   --profile dev      : Fast local build (sccache, no LTO/PGO)
-  --profile release  : Full LTO/PGO release build
+  --profile release  : ThinLTO + PGO + Rust SIMD release build
   --step bootstrap   : Run ./mach --no-interactive bootstrap
   --step configure   : Run ./mach configure (fast toolchain/VS SDK check)
   --step build       : Run full ./mach build
@@ -51,7 +51,7 @@ def find_mozillabuild_bash() -> tuple[Path, Path]:
 def mozilla_rust_version(src_dir: Path) -> str:
     """Resolve the pinned Rust version Mozilla builds this Firefox tree with.
 
-    Cross-language LTO (--enable-lto=cross,full) requires rustc's LLVM major
+    Cross-language LTO (--enable-lto=cross,thin) requires rustc's LLVM major
     version to match the clang fetched by `mach bootstrap`.
     """
     rust_yml = src_dir / "taskcluster" / "kinds" / "toolchain" / "rust.yml"
