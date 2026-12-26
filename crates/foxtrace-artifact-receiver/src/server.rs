@@ -21,6 +21,7 @@ use crate::store::{ArtifactCommitRequest, ArtifactStore};
 
 const MAX_CONCURRENT_CLIENTS: usize = 64;
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const IN_MEMORY_FAST_PATH_MAX_BYTES: u64 = 256 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const WIN32_ERROR_BROKEN_PIPE: i32 = 109;
@@ -268,86 +269,128 @@ async fn handle_client(
             None
         };
 
-        // Allocate unique temp file on blocking pool.
-        let store_tmp = Arc::clone(&store);
-        let temp_created = tokio::task::spawn_blocking(move || store_tmp.create_temp_file()).await;
-        let (std_file, tmp_path, guard) = match temp_created {
-            Ok(Ok(tuple)) => tuple,
-            _ => {
+        let (sha256, commit_res) = if hdr.declared_len <= IN_MEMORY_FAST_PATH_MAX_BYTES {
+            // Fast path for small artifacts (<= 256 KiB): buffer in RAM, hash, and skip
+            // temp-file creation completely whenever the blob is already deduplicated.
+            let body_len = hdr.declared_len as usize;
+            let mut body = vec![0u8; body_len];
+            let mut offset = 0usize;
+            let mut stream_ok = true;
+            while offset < body_len {
+                let end = (offset + STREAM_CHUNK_SIZE).min(body_len);
+                match time::timeout(IO_CHUNK_TIMEOUT, pipe.read(&mut body[offset..end])).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                        stream_ok = false;
+                        break;
+                    }
+                    Ok(Ok(n)) => {
+                        offset += n;
+                    }
+                }
+            }
+            if !stream_ok {
+                counters.aborted_streams.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
+            let sha256: [u8; 32] = Sha256::digest(&body).into();
+            let commit_req = ArtifactCommitRequest {
+                session_id: hdr.session_id,
+                artifact_id: hdr.artifact_id,
+                creator_event_id: hdr.creator_event_id,
+                request_id: hdr.request_id,
+                kind,
+                sha256,
+                byte_length: hdr.declared_len,
+                metadata,
+            };
+            let store_commit = Arc::clone(&store);
+            let res = tokio::task::spawn_blocking(move || {
+                store_commit.commit_in_memory_and_record(&body, commit_req)
+            })
+            .await;
+            (sha256, res)
+        } else {
+            // Large streaming path (> 256 KiB): stream directly into unique temp file on disk.
+            let store_tmp = Arc::clone(&store);
+            let temp_created =
+                tokio::task::spawn_blocking(move || store_tmp.create_temp_file()).await;
+            let (std_file, tmp_path, guard) = match temp_created {
+                Ok(Ok(tuple)) => tuple,
+                _ => {
+                    counters.refused_artifacts.fetch_add(1, Ordering::AcqRel);
+                    let ack = ArtifactAck::err(hdr.artifact_id, ArtifactAckStatus::IO_ERROR);
+                    let _ = pipe.write_all(&ack.to_bytes()).await;
+                    let _ = pipe.flush().await;
+                    break;
+                }
+            };
+
+            let mut async_file = tokio::fs::File::from_std(std_file);
+            let mut hasher = Sha256::new();
+            let mut remaining = hdr.declared_len;
+            let mut stream_ok = true;
+
+            while remaining > 0 {
+                let want = usize::try_from(remaining.min(chunk_buf.len() as u64))
+                    .unwrap_or(chunk_buf.len());
+                match time::timeout(IO_CHUNK_TIMEOUT, pipe.read(&mut chunk_buf[..want])).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                        stream_ok = false;
+                        break;
+                    }
+                    Ok(Ok(n)) => {
+                        hasher.update(&chunk_buf[..n]);
+                        if async_file.write_all(&chunk_buf[..n]).await.is_err() {
+                            stream_ok = false;
+                            break;
+                        }
+                        remaining -= n as u64;
+                    }
+                }
+            }
+
+            if !stream_ok {
+                let std_f = async_file.into_std().await;
+                drop(std_f);
+                drop(guard);
+                counters.aborted_streams.fetch_add(1, Ordering::AcqRel);
+                break;
+            }
+
+            if async_file.flush().await.is_err() {
+                let std_f = async_file.into_std().await;
+                drop(std_f);
+                drop(guard);
                 counters.refused_artifacts.fetch_add(1, Ordering::AcqRel);
                 let ack = ArtifactAck::err(hdr.artifact_id, ArtifactAckStatus::IO_ERROR);
                 let _ = pipe.write_all(&ack.to_bytes()).await;
                 let _ = pipe.flush().await;
                 break;
             }
-        };
 
-        // Stream bounded body chunks into temp file while computing SHA-256 on the fly.
-        let mut async_file = tokio::fs::File::from_std(std_file);
-        let mut hasher = Sha256::new();
-        let mut remaining = hdr.declared_len;
-        let mut stream_ok = true;
-
-        while remaining > 0 {
-            let want = usize::try_from(remaining.min(chunk_buf.len() as u64))
-                .unwrap_or(chunk_buf.len());
-            match time::timeout(IO_CHUNK_TIMEOUT, pipe.read(&mut chunk_buf[..want])).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
-                    stream_ok = false;
-                    break;
-                }
-                Ok(Ok(n)) => {
-                    hasher.update(&chunk_buf[..n]);
-                    if async_file.write_all(&chunk_buf[..n]).await.is_err() {
-                        stream_ok = false;
-                        break;
-                    }
-                    remaining -= n as u64;
-                }
-            }
-        }
-
-        if !stream_ok {
-            // Ensure file handle is synchronously closed before TempFileGuard removes it on Windows.
+            // Synchronously close the OS handle before MoveFileExW on Windows.
             let std_f = async_file.into_std().await;
             drop(std_f);
-            drop(guard);
-            counters.aborted_streams.fetch_add(1, Ordering::AcqRel);
-            break;
-        }
 
-        if async_file.flush().await.is_err() || async_file.sync_all().await.is_err() {
-            let std_f = async_file.into_std().await;
-            drop(std_f);
-            drop(guard);
-            counters.refused_artifacts.fetch_add(1, Ordering::AcqRel);
-            let ack = ArtifactAck::err(hdr.artifact_id, ArtifactAckStatus::IO_ERROR);
-            let _ = pipe.write_all(&ack.to_bytes()).await;
-            let _ = pipe.flush().await;
-            break;
-        }
+            let sha256: [u8; 32] = hasher.finalize().into();
+            let commit_req = ArtifactCommitRequest {
+                session_id: hdr.session_id,
+                artifact_id: hdr.artifact_id,
+                creator_event_id: hdr.creator_event_id,
+                request_id: hdr.request_id,
+                kind,
+                sha256,
+                byte_length: hdr.declared_len,
+                metadata,
+            };
 
-        // Synchronously close the OS handle before MoveFileExW on Windows.
-        let std_f = async_file.into_std().await;
-        drop(std_f);
-
-        let sha256: [u8; 32] = hasher.finalize().into();
-        let commit_req = ArtifactCommitRequest {
-            session_id: hdr.session_id,
-            artifact_id: hdr.artifact_id,
-            creator_event_id: hdr.creator_event_id,
-            request_id: hdr.request_id,
-            kind,
-            sha256,
-            byte_length: hdr.declared_len,
-            metadata,
+            let store_commit = Arc::clone(&store);
+            let res = tokio::task::spawn_blocking(move || {
+                store_commit.commit_and_record(&tmp_path, guard, commit_req)
+            })
+            .await;
+            (sha256, res)
         };
-
-        let store_commit = Arc::clone(&store);
-        let commit_res = tokio::task::spawn_blocking(move || {
-            store_commit.commit_and_record(&tmp_path, guard, commit_req)
-        })
-        .await;
 
         match commit_res {
             Ok(Ok(deduplicated)) => {

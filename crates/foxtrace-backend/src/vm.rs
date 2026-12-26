@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -8,14 +8,20 @@ use base64::engine::general_purpose::STANDARD;
 use foxtrace_proto::control::{
     ArmedSiteKind, ArmedSiteSpec, ControlCommand, MAX_ARMED_SITES, MAX_WASM_MEMORY_READ_BYTES,
 };
-use foxtrace_proto::event::EventType;
+use foxtrace_proto::event::{EventFlags, EventType, StoredEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
 use crate::security::{atomic_write_json, validate_sha256};
-use crate::store::{load_session_events, read_session_meta};
+use crate::sources::is_browser_internal_source_url;
+use crate::store::{
+    collect_manifest_source_urls, index_manifest_by_id, load_interned_script_url, load_manifest,
+    load_session_events, parse_truncated_json_string_field, read_session_meta,
+    resolve_unique_url_prefix,
+};
 use crate::supervisor::{ControlTarget, send_control_command};
+use crate::traffic::aggregate_requests_with_aliases;
 
 const MAX_API_ARMED_SITES: usize = 256;
 
@@ -25,6 +31,8 @@ pub struct VmQuery {
     pub module_hash: Option<String>,
     pub invocation_id: Option<u64>,
     pub tab_id: Option<u32>,
+    #[serde(default)]
+    pub include_internal: bool,
     pub offset: Option<usize>,
     pub limit: Option<usize>,
 }
@@ -103,6 +111,7 @@ pub struct VmInvocationSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VmObservationsResponse {
     pub total: usize,
+    pub total_invocations: usize,
     pub wasm_dispatch_enabled: bool,
     pub armed_sites: Vec<ArmedSiteEntry>,
     pub observations: Vec<VmObservationItem>,
@@ -229,6 +238,49 @@ fn infer_dispatch_kind(event_type: EventType, parsed: Option<&Value>) -> String 
     }
 }
 
+pub(crate) fn is_internal_vm_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.eq_ignore_ascii_case("self-hosted") || is_browser_internal_source_url(trimmed)
+}
+
+fn hydrate_vm_script_url(
+    session_dir: &Path,
+    ev: &StoredEvent,
+    parsed: Option<&Value>,
+    manifest_by_id: &HashMap<u64, foxtrace_proto::artifact::ArtifactManifestEntry>,
+    full_source_urls: &[String],
+    url_cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if let Some(full) =
+        load_interned_script_url(session_dir, ev.artifact_id, manifest_by_id, url_cache)
+    {
+        return Some(full);
+    }
+    let payload = ev.payload_utf8.as_deref();
+    let raw_url = parsed
+        .and_then(|v| v.get("script_url").or_else(|| v.get("url")))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            payload.and_then(|p| {
+                parse_truncated_json_string_field(p, "script_url")
+                    .or_else(|| parse_truncated_json_string_field(p, "url"))
+            })
+        })?;
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let looks_truncated =
+        (80..=98).contains(&trimmed.len()) || (ev.flags & EventFlags::PAYLOAD_TRUNCATED) != 0;
+    if looks_truncated
+        && let Some(expanded) = resolve_unique_url_prefix(trimmed, full_source_urls)
+    {
+        return Some(expanded);
+    }
+    Some(trimmed.to_owned())
+}
+
 pub fn query_vm(
     session_dir: &Path,
     session_id: &str,
@@ -236,16 +288,27 @@ pub fn query_vm(
 ) -> Result<VmObservationsResponse, ApiError> {
     let meta = read_session_meta(session_dir, session_id);
     let events = load_session_events(session_dir)?;
+    let manifest = load_manifest(session_dir)?;
+    let manifest_by_id = index_manifest_by_id(&manifest);
     let armed_sites = load_armed_sites(session_dir);
 
-    // Correlate invocation_id -> request_id across all events (Necko + JsInvocationRequest).
+    let (_, req_aliases) =
+        aggregate_requests_with_aliases(session_dir, &events, &manifest_by_id);
+    let mut url_cache: HashMap<String, Option<String>> = HashMap::new();
+    let full_source_urls = collect_manifest_source_urls(session_dir, &manifest, &mut url_cache);
+
+    // Correlate invocation_id -> canonical request_id across all events (resolving aliases).
     let mut inv_requests: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for ev in &events {
         if ev.invocation_id != 0 && ev.request_id != 0 {
+            let canonical_req = req_aliases
+                .get(&ev.request_id)
+                .copied()
+                .unwrap_or(ev.request_id);
             inv_requests
                 .entry(ev.invocation_id)
                 .or_default()
-                .insert(ev.request_id);
+                .insert(canonical_req);
         }
     }
 
@@ -274,11 +337,14 @@ pub fn query_vm(
             .and_then(|v| v.get("module_hash").or_else(|| v.get("module_sha256")))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let script_url = parsed
-            .as_ref()
-            .and_then(|v| v.get("script_url").or_else(|| v.get("url")))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let script_url = hydrate_vm_script_url(
+            session_dir,
+            &ev,
+            parsed.as_ref(),
+            &manifest_by_id,
+            &full_source_urls,
+            &mut url_cache,
+        );
         let dispatch_kind = infer_dispatch_kind(ev.event_type, parsed.as_ref());
         let trap = parsed
             .as_ref()
@@ -286,9 +352,17 @@ pub fn query_vm(
             .and_then(Value::as_str)
             .map(str::to_owned);
 
+        let canonical_ev_req = if ev.request_id != 0 {
+            req_aliases
+                .get(&ev.request_id)
+                .copied()
+                .unwrap_or(ev.request_id)
+        } else {
+            0
+        };
         let mut linked_reqs: BTreeSet<u64> = BTreeSet::new();
-        if ev.request_id != 0 {
-            linked_reqs.insert(ev.request_id);
+        if canonical_ev_req != 0 {
+            linked_reqs.insert(canonical_ev_req);
         }
         if ev.invocation_id != 0
             && let Some(rset) = inv_requests.get(&ev.invocation_id)
@@ -325,7 +399,7 @@ pub fn query_vm(
             monotonic_time_ns: ev.monotonic_time_ns,
             event_type: ev.event_type,
             tab_id: ev.tab_id,
-            request_id: ev.request_id,
+            request_id: canonical_ev_req,
             invocation_id: ev.invocation_id,
             site_id: ev.site_id,
             module_hash,
@@ -357,6 +431,19 @@ pub fn query_vm(
         all_obs.push(item);
     }
 
+    // Identify purely internal invocations (only browser-internal/self-hosted script_urls,
+    // no Wasm module hashes, no linked page requests) so settle/child events filter cleanly too.
+    let internal_inv_ids: HashSet<u64> = inv_map
+        .iter()
+        .filter(|(_, acc)| {
+            !acc.script_urls.is_empty()
+                && acc.script_urls.iter().all(|u| is_internal_vm_url(u))
+                && acc.module_hashes.is_empty()
+                && acc.request_ids.is_empty()
+        })
+        .map(|(&inv_id, _)| inv_id)
+        .collect();
+
     let kind_filter = query
         .dispatch_kind
         .as_deref()
@@ -367,6 +454,18 @@ pub fn query_vm(
     let filtered: Vec<VmObservationItem> = all_obs
         .into_iter()
         .filter(|obs| {
+            if !query.include_internal {
+                if obs
+                    .script_url
+                    .as_deref()
+                    .is_some_and(is_internal_vm_url)
+                {
+                    return false;
+                }
+                if obs.invocation_id != 0 && internal_inv_ids.contains(&obs.invocation_id) {
+                    return false;
+                }
+            }
             if let Some(kf) = &kind_filter
                 && obs
                     .dispatch_kind
@@ -402,32 +501,79 @@ pub fn query_vm(
         })
         .collect();
 
+    let matched_inv_ids: HashSet<u64> = filtered
+        .iter()
+        .filter(|obs| obs.invocation_id != 0)
+        .map(|obs| obs.invocation_id)
+        .collect();
+
     let total = filtered.len();
     let offset = query.offset.unwrap_or(0).min(total);
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let observations = filtered.into_iter().skip(offset).take(limit).collect();
 
-    let invocations = inv_map
+    let mut filtered_invocations: Vec<VmInvocationSummary> = inv_map
         .into_iter()
-        .map(|(invocation_id, acc)| VmInvocationSummary {
-            invocation_id,
-            tab_id: acc.tab_id,
-            started_ns: acc.started_ns,
-            settled_ns: acc.settled_ns,
-            observation_count: acc.observation_count,
-            request_ids: acc.request_ids.into_iter().collect(),
-            module_hashes: acc.module_hashes.into_iter().collect(),
-            script_urls: acc.script_urls.into_iter().collect(),
-            trapped: acc.trapped,
+        .filter(|(inv_id, acc)| {
+            if !query.include_internal && internal_inv_ids.contains(inv_id) {
+                return false;
+            }
+            if let Some(want_inv) = query.invocation_id
+                && *inv_id != want_inv
+            {
+                return false;
+            }
+            if let Some(want_tab) = query.tab_id
+                && acc.tab_id != want_tab
+            {
+                return false;
+            }
+            if let Some(mf) = &mod_filter
+                && !mf.is_empty()
+                && !acc
+                    .module_hashes
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(mf))
+            {
+                return false;
+            }
+            kind_filter.is_none() || matched_inv_ids.contains(inv_id)
+        })
+        .map(|(invocation_id, acc)| {
+            let script_urls = if query.include_internal {
+                acc.script_urls.into_iter().collect()
+            } else {
+                acc.script_urls
+                    .into_iter()
+                    .filter(|u| !is_internal_vm_url(u))
+                    .collect()
+            };
+            VmInvocationSummary {
+                invocation_id,
+                tab_id: acc.tab_id,
+                started_ns: acc.started_ns,
+                settled_ns: acc.settled_ns,
+                observation_count: acc.observation_count,
+                request_ids: acc.request_ids.into_iter().collect(),
+                module_hashes: acc.module_hashes.into_iter().collect(),
+                script_urls,
+                trapped: acc.trapped,
+            }
         })
         .collect();
 
+    let total_invocations = filtered_invocations.len();
+    if query.invocation_id.is_none() && filtered_invocations.len() > limit {
+        filtered_invocations.truncate(limit);
+    }
+
     Ok(VmObservationsResponse {
         total,
+        total_invocations,
         wasm_dispatch_enabled: meta.wasm_dispatch,
         armed_sites,
         observations,
-        invocations,
+        invocations: filtered_invocations,
     })
 }
 

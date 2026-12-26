@@ -43,15 +43,22 @@ mod tests {
 
     use crate::api::{AppState, build_router};
     use crate::backend_detect::load_rules;
+    use crate::fingerprints::{FingerprintQuery, query_fingerprints};
+    use crate::flow::{build_flow_graph, trace_request_lineage};
     use crate::security::{
         is_allowed_loopback_origin, validate_loopback_host, validate_session_id, validate_sha256,
     };
-    use crate::sources::is_browser_internal_source_url;
+    use crate::sources::{
+        SourcesQuery, is_browser_internal_source_url, list_and_search_sources,
+    };
     use crate::supervisor::{
         BROWSER_GRACEFUL_SHUTDOWN_MS, SessionSupervisor, SupervisorConfig, build_browser_launch_args,
         discover_browser_exe_from_roots, split_camou_config_chunks,
     };
-    use crate::traffic::{decompress_bounded, is_sensitive_header, is_sensitive_key};
+    use crate::traffic::{
+        TrafficQuery, decompress_bounded, get_request_detail, is_sensitive_header,
+        is_sensitive_key, query_traffic,
+    };
     use crate::vm::{VmQuery, query_vm};
     use crate::wasm::{WasmRunRequest, WasmTypedVal, run_wasm_bytes};
 
@@ -1326,5 +1333,792 @@ function fetchToken() {
         assert!(!is_browser_internal_source_url("http://127.0.0.1:55982/static/vm_signer.js"));
         assert!(!is_browser_internal_source_url("https://app.example.test/app.js"));
         assert!(!is_browser_internal_source_url("file:///C:/dev/project/demo.js"));
+    }
+
+    #[test]
+    fn m6_coalesces_orphan_high_id_requests_and_drops_truncated_stack_tail() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_m6_coalesce");
+        fs::create_dir_all(&sdir).expect("mkdir");
+        fs::write(
+            sdir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "id": "s_m6_coalesce",
+                "session_id_num": 601,
+                "wasm_dispatch": true
+            }))
+            .expect("session json"),
+        )
+        .expect("write session.json");
+
+        let high_id: u64 = (1u64 << 32) | 42;
+        let low_id: u64 = 77;
+        let high_prefix_id: u64 = (1u64 << 32) | 43;
+        let low_prefix_id: u64 = 78;
+        let unrelated_low_id: u64 = 79;
+
+        let exact_url = "https://api.example.test/v2/items/list?cursor=1";
+        let long_url = "https://api.example.test/v2/streaming/telemetry/events/batch?device=bench&session_group=alpha_0123456789&sig=full_token_xyz";
+        let long_url_prefix = &long_url[..82];
+
+        let req_hdrs = serde_json::to_vec(&json!({
+            "__url": long_url,
+            "__method": "POST",
+            "x-client": "bench"
+        }))
+        .expect("req hdrs");
+        let req_hdr_sha = write_blob(&sdir, &req_hdrs);
+        let resp_body = br#"{"status":"ok","items":[1,2,3]}"#;
+        let resp_body_sha = write_blob(&sdir, resp_body);
+
+        let manifest = [
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 601,
+                artifact_id: 501,
+                creator_event_id: 4,
+                request_id: low_id,
+                kind: ArtifactKind::HttpResponseBody,
+                sha256: resp_body_sha.clone(),
+                byte_length: resp_body.len() as u64,
+                blob_rel_path: format!("blobs/{}/{resp_body_sha}.bin", &resp_body_sha[..2]),
+                deduplicated: false,
+                metadata: None,
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 601,
+                artifact_id: 502,
+                creator_event_id: 11,
+                request_id: low_prefix_id,
+                kind: ArtifactKind::HttpRequestBody,
+                sha256: req_hdr_sha.clone(),
+                byte_length: req_hdrs.len() as u64,
+                blob_rel_path: format!("blobs/{}/{req_hdr_sha}.bin", &req_hdr_sha[..2]),
+                deduplicated: false,
+                metadata: None,
+            },
+        ];
+        let manifest_text = manifest
+            .iter()
+            .map(|e| serde_json::to_string(e).expect("json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(sdir.join("manifest.jsonl"), manifest_text).expect("write manifest");
+
+        // Pair 1: exact URL orphan high-ID + replacement low-ID within 500ms + truncated stack tail
+        let mut e1 = base_event(
+            1,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(&format!(r#"{{"method":"GET","url":"{exact_url}"}}"#)),
+        );
+        e1.request_id = high_id;
+        e1.tab_id = 3;
+        e1.invocation_id = 505;
+        e1.monotonic_time_ns = 1_000_000_000;
+
+        let mut e2 = base_event(
+            2,
+            EventCategory::Network,
+            EventType::RequestInitiatorStack,
+            Some("signReq@https://cdn.example.test/app.js:12:4\nval"),
+        );
+        e2.request_id = high_id;
+        e2.tab_id = 3;
+        e2.flags = EventFlags::PAYLOAD_TRUNCATED;
+        e2.monotonic_time_ns = 1_001_000_000;
+
+        let mut e3 = base_event(
+            3,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(&format!(r#"{{"method":"GET","url":"{exact_url}"}}"#)),
+        );
+        e3.request_id = low_id;
+        e3.tab_id = 0;
+        e3.monotonic_time_ns = 1_120_000_000;
+
+        let mut e4 = base_event(
+            4,
+            EventCategory::Network,
+            EventType::ResponseHeaders,
+            Some(r#"{"Content-Type":"application/json"}"#),
+        );
+        e4.request_id = low_id;
+        e4.tab_id = 0;
+        e4.status_code = 200;
+        e4.monotonic_time_ns = 1_180_000_000;
+
+        let mut e5 = base_event(5, EventCategory::Network, EventType::ResponseBody, None);
+        e5.request_id = low_id;
+        e5.tab_id = 0;
+        e5.artifact_id = 501;
+        e5.decoded_body_length = resp_body.len() as i64;
+        e5.monotonic_time_ns = 1_185_000_000;
+
+        let mut e6 = base_event(6, EventCategory::Network, EventType::RequestCompleted, None);
+        e6.request_id = low_id;
+        e6.tab_id = 0;
+        e6.status_code = 200;
+        e6.monotonic_time_ns = 1_190_000_000;
+
+        let mut e7 = base_event(
+            7,
+            EventCategory::Vm,
+            EventType::JsDispatchObservation,
+            Some(r#"{"script_url":"https://cdn.example.test/app.js","bytecode_offset":18}"#),
+        );
+        e7.invocation_id = 505;
+        e7.request_id = low_id;
+        e7.tab_id = 3;
+        e7.monotonic_time_ns = 1_005_000_000;
+
+        // Pair 2: >=64-char HTTP prefix match (truncated high-ID URL <-> hydrated low-ID URL)
+        let mut e8 = base_event(
+            8,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(&format!(r#"{{"method":"POST","url":"{long_url_prefix}"#)),
+        );
+        e8.request_id = high_prefix_id;
+        e8.tab_id = 3;
+        e8.flags = EventFlags::PAYLOAD_TRUNCATED;
+        e8.monotonic_time_ns = 2_000_000_000;
+
+        let mut e9 = base_event(
+            9,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(&format!(r#"{{"method":"POST","url":"{long_url_prefix}"#)),
+        );
+        e9.request_id = low_prefix_id;
+        e9.tab_id = 0;
+        e9.flags = EventFlags::PAYLOAD_TRUNCATED;
+        e9.monotonic_time_ns = 2_050_000_000;
+
+        let mut e10 = base_event(10, EventCategory::Network, EventType::RequestHeaders, None);
+        e10.request_id = low_prefix_id;
+        e10.tab_id = 0;
+        e10.artifact_id = 502;
+        e10.monotonic_time_ns = 2_055_000_000;
+
+        let mut e11 = base_event(11, EventCategory::Network, EventType::RequestCompleted, None);
+        e11.request_id = low_prefix_id;
+        e11.tab_id = 0;
+        e11.status_code = 204;
+        e11.monotonic_time_ns = 2_090_000_000;
+
+        // Unrelated request on exact_url > 10 seconds later must NOT merge
+        let mut e12 = base_event(
+            12,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(&format!(r#"{{"method":"GET","url":"{exact_url}"}}"#)),
+        );
+        e12.request_id = unrelated_low_id;
+        e12.tab_id = 0;
+        e12.monotonic_time_ns = 15_000_000_000;
+
+        let mut e13 = base_event(13, EventCategory::Network, EventType::RequestCompleted, None);
+        e13.request_id = unrelated_low_id;
+        e13.tab_id = 0;
+        e13.status_code = 200;
+        e13.monotonic_time_ns = 15_100_000_000;
+
+        let ev_lines = [e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13]
+            .iter()
+            .map(|e| serde_json::to_string(e).expect("ev json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(sdir.join("events.jsonl"), ev_lines).expect("write events");
+
+        // 1. Traffic query shows 3 requests (2 coalesced high-IDs + 1 unrelated late low-ID)
+        let traffic = query_traffic(&sdir, &TrafficQuery::default()).expect("query_traffic");
+        assert_eq!(traffic.total, 3);
+        let item1 = traffic
+            .items
+            .iter()
+            .find(|r| r.request_id == high_id)
+            .expect("coalesced high_id");
+        assert_eq!(item1.status_code, 200);
+        assert_eq!(item1.tab_id, 3);
+        assert_eq!(item1.invocation_id, 505);
+        assert!(item1.has_response_body);
+        assert!(!traffic.items.iter().any(|r| r.request_id == low_id));
+        assert!(!traffic.items.iter().any(|r| r.request_id == low_prefix_id));
+
+        let item2 = traffic
+            .items
+            .iter()
+            .find(|r| r.request_id == high_prefix_id)
+            .expect("coalesced prefix high_id");
+        assert_eq!(item2.status_code, 204);
+        assert_eq!(item2.url, long_url);
+
+        assert!(traffic.items.iter().any(|r| r.request_id == unrelated_low_id));
+
+        // 2. get_request_detail resolves aliased low_id transparently & drops truncated tail frame `val`
+        let detail_high = get_request_detail(&sdir, high_id, true).expect("detail high");
+        let detail_low = get_request_detail(&sdir, low_id, true).expect("detail aliased low");
+        assert_eq!(detail_low.summary.request_id, high_id);
+        assert_eq!(detail_high.initiator_stack.len(), 1);
+        assert_eq!(detail_high.initiator_stack[0].function_name, "signReq");
+        let body_json: Value = serde_json::from_str(
+            detail_low
+                .response_body
+                .as_ref()
+                .and_then(|b| b.preview_utf8.as_deref())
+                .expect("coalesced response body preview"),
+        )
+        .expect("valid json preview");
+        assert_eq!(body_json, json!({ "status": "ok", "items": [1, 2, 3] }));
+
+        // 3. trace_request_lineage resolves both high_id and aliased low_id
+        let lineage_low = trace_request_lineage(&sdir, low_id).expect("lineage via low alias");
+        assert_eq!(lineage_low.request_id, high_id);
+        assert_eq!(lineage_low.stack.len(), 1);
+        assert_eq!(lineage_low.invocation_id, 505);
+        assert_eq!(lineage_low.vm_event_seqs, vec![7]);
+
+        // 4. build_flow_graph has no orphaned low_id request nodes
+        let graph = build_flow_graph(&sdir).expect("flow graph");
+        assert!(graph.nodes.iter().any(|n| n.id == format!("req:{high_id}")));
+        assert!(!graph.nodes.iter().any(|n| n.id == format!("req:{low_id}")));
+
+        // 5. query_vm maps linked_request_ids through alias map to canonical high_id
+        let vm = query_vm(&sdir, "s_m6_coalesce", &VmQuery::default()).expect("query_vm");
+        assert_eq!(vm.observations.len(), 1);
+        assert_eq!(vm.observations[0].linked_request_ids, vec![high_id]);
+    }
+
+    #[test]
+    fn m6_response_body_mime_metadata_does_not_pollute_preview() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_m6_mime");
+        fs::create_dir_all(&sdir).expect("mkdir");
+
+        // Request 10: bare MIME string with artifact_id=0
+        let mut r1_init = base_event(
+            1,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(r#"{"method":"GET","url":"https://api.example.test/a"}"#),
+        );
+        r1_init.request_id = 10;
+        let mut r1_body = base_event(
+            2,
+            EventCategory::Network,
+            EventType::ResponseBody,
+            Some("application/json"),
+        );
+        r1_body.request_id = 10;
+        r1_body.decoded_body_length = 4096;
+
+        // Request 11: structured JSON {"content_type":"..."} with artifact_id=0
+        let mut r2_init = base_event(
+            3,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(r#"{"method":"GET","url":"https://api.example.test/b"}"#),
+        );
+        r2_init.request_id = 11;
+        let mut r2_body = base_event(
+            4,
+            EventCategory::Network,
+            EventType::ResponseBody,
+            Some(r#"{"content_type":"text/plain; charset=utf-8"}"#),
+        );
+        r2_body.request_id = 11;
+        r2_body.decoded_body_length = 2048;
+
+        // Request 12: actual inline body payload (not MIME metadata)
+        let mut r3_init = base_event(
+            5,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(r#"{"method":"GET","url":"https://api.example.test/c"}"#),
+        );
+        r3_init.request_id = 12;
+        let mut r3_body = base_event(
+            6,
+            EventCategory::Network,
+            EventType::ResponseBody,
+            Some("hello-inline"),
+        );
+        r3_body.request_id = 12;
+        r3_body.decoded_body_length = 12;
+
+        let ev_lines = [r1_init, r1_body, r2_init, r2_body, r3_init, r3_body]
+            .iter()
+            .map(|e| serde_json::to_string(e).expect("json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(sdir.join("events.jsonl"), ev_lines).expect("write events");
+
+        let d1 = get_request_detail(&sdir, 10, true).expect("detail 10");
+        assert_eq!(d1.summary.content_type, "application/json");
+        let b1 = d1.response_body.expect("missing body metadata placeholder");
+        assert_eq!(b1.artifact_id, 0);
+        assert_eq!(b1.byte_length, 4096);
+        assert_eq!(b1.preview_utf8, None);
+        assert_eq!(b1.preview_hex, None);
+        assert!(b1.truncated);
+
+        let d2 = get_request_detail(&sdir, 11, true).expect("detail 11");
+        assert_eq!(d2.summary.content_type, "text/plain; charset=utf-8");
+        let b2 = d2.response_body.expect("missing body metadata placeholder");
+        assert_eq!(b2.artifact_id, 0);
+        assert_eq!(b2.byte_length, 2048);
+        assert_eq!(b2.preview_utf8, None);
+        assert_eq!(b2.preview_hex, None);
+        assert!(b2.truncated);
+
+        let d3 = get_request_detail(&sdir, 12, true).expect("detail 12");
+        let b3 = d3.response_body.expect("inline body");
+        assert_eq!(b3.preview_utf8.as_deref(), Some("hello-inline"));
+        assert!(!b3.truncated);
+    }
+
+    #[test]
+    fn m6_vm_hydration_internal_filtering_and_strict_invocation_filters() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_m6_vm");
+        fs::create_dir_all(&sdir).expect("mkdir");
+        fs::write(
+            sdir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "id": "s_m6_vm",
+                "session_id_num": 602,
+                "wasm_dispatch": true
+            }))
+            .expect("session json"),
+        )
+        .expect("write session");
+
+        let full_interned_url = "https://cdn.example.test/assets/deep/nested/v1/worker-signer-bundle-0123456789abcdef0123456789.js";
+        let interned_blob = serde_json::to_vec(&json!({
+            "kind": "script_url",
+            "url": full_interned_url
+        }))
+        .expect("interned blob");
+        let interned_sha = write_blob(&sdir, &interned_blob);
+
+        let full_manifest_url = "https://cdn.example.test/static/bundles/app-runtime-loader-chunk-abcdef0123456789abcdef0123456789.js";
+        let manifest_js = b"function runLoader() { return 1; }";
+        let manifest_js_sha = write_blob(&sdir, manifest_js);
+
+        let manifest = [
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 602,
+                artifact_id: 801,
+                creator_event_id: 1,
+                request_id: 0,
+                kind: ArtifactKind::Unknown,
+                sha256: interned_sha.clone(),
+                byte_length: interned_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{interned_sha}.bin", &interned_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "kind": "script_url" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 602,
+                artifact_id: 802,
+                creator_event_id: 2,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: manifest_js_sha.clone(),
+                byte_length: manifest_js.len() as u64,
+                blob_rel_path: format!("blobs/{}/{manifest_js_sha}.bin", &manifest_js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": full_manifest_url })),
+            },
+        ];
+        fs::write(
+            sdir.join("manifest.jsonl"),
+            manifest
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write manifest");
+
+        // Inv 10 (tab 1): interned long URL + js_dispatch
+        let mut e1 = base_event(
+            1,
+            EventCategory::Vm,
+            EventType::JsInvocationStart,
+            Some(&format!(r#"{{"script_url":"{}"}}"#, &full_interned_url[..86])),
+        );
+        e1.invocation_id = 10;
+        e1.tab_id = 1;
+        e1.artifact_id = 801;
+        let mut e2 = base_event(
+            2,
+            EventCategory::Vm,
+            EventType::JsDispatchObservation,
+            Some(&format!(r#"{{"script_url":"{}","bytecode_offset":4}}"#, &full_interned_url[..86])),
+        );
+        e2.invocation_id = 10;
+        e2.tab_id = 1;
+        e2.artifact_id = 801;
+
+        // Inv 11 (tab 2): truncated 88-char prefix matching manifest URL + wasm br_table
+        let trunc_prefix = &full_manifest_url[..88];
+        let mut e3 = base_event(
+            3,
+            EventCategory::Vm,
+            EventType::JsInvocationStart,
+            Some(&format!(r#"{{"script_url":"{trunc_prefix}"#)),
+        );
+        e3.invocation_id = 11;
+        e3.tab_id = 2;
+        e3.flags = EventFlags::PAYLOAD_TRUNCATED;
+        let mut e4 = base_event(
+            4,
+            EventCategory::Vm,
+            EventType::WasmDispatchObservation,
+            Some(r#"{"module_hash":"aaaa1111bbbb2222","func_index":2,"arm_selector":3}"#),
+        );
+        e4.invocation_id = 11;
+        e4.tab_id = 2;
+
+        // Inv 12 (tab 1): internal self-hosted & resource:// must be excluded by default
+        let mut e5 = base_event(
+            5,
+            EventCategory::Vm,
+            EventType::JsInvocationStart,
+            Some(r#"{"script_url":"self-hosted"}"#),
+        );
+        e5.invocation_id = 12;
+        e5.tab_id = 1;
+        let mut e6 = base_event(
+            6,
+            EventCategory::Vm,
+            EventType::JsDispatchObservation,
+            Some(r#"{"script_url":"resource://gre/modules/App.sys.mjs","bytecode_offset":9}"#),
+        );
+        e6.invocation_id = 12;
+        e6.tab_id = 1;
+
+        fs::write(
+            sdir.join("events.jsonl"),
+            [e1, e2, e3, e4, e5, e6]
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write events");
+
+        // Default: include_internal=false excludes inv 12 and hydrates inv 10 & 11 URLs
+        let res_default = query_vm(&sdir, "s_m6_vm", &VmQuery::default()).expect("default vm");
+        assert_eq!(res_default.total, 4);
+        assert_eq!(res_default.total_invocations, 2);
+        assert_eq!(res_default.invocations.len(), 2);
+        let inv10 = res_default
+            .invocations
+            .iter()
+            .find(|i| i.invocation_id == 10)
+            .expect("inv 10");
+        assert_eq!(inv10.script_urls, vec![full_interned_url.to_owned()]);
+        let inv11 = res_default
+            .invocations
+            .iter()
+            .find(|i| i.invocation_id == 11)
+            .expect("inv 11");
+        assert_eq!(inv11.script_urls, vec![full_manifest_url.to_owned()]);
+
+        // include_internal=true surfaces inv 12
+        let res_all = query_vm(
+            &sdir,
+            "s_m6_vm",
+            &VmQuery {
+                include_internal: true,
+                ..VmQuery::default()
+            },
+        )
+        .expect("all vm");
+        assert_eq!(res_all.total, 6);
+        assert_eq!(res_all.total_invocations, 3);
+
+        // Strict invocation filtering by tab_id, module_hash, dispatch_kind, and limit cap
+        let by_tab = query_vm(
+            &sdir,
+            "s_m6_vm",
+            &VmQuery {
+                tab_id: Some(2),
+                ..VmQuery::default()
+            },
+        )
+        .expect("tab 2");
+        assert_eq!(by_tab.total_invocations, 1);
+        assert_eq!(by_tab.invocations[0].invocation_id, 11);
+
+        let by_mod = query_vm(
+            &sdir,
+            "s_m6_vm",
+            &VmQuery {
+                module_hash: Some("aaaa1111bbbb2222".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("module_hash");
+        assert_eq!(by_mod.total_invocations, 1);
+        assert_eq!(by_mod.invocations[0].invocation_id, 11);
+
+        let by_kind = query_vm(
+            &sdir,
+            "s_m6_vm",
+            &VmQuery {
+                dispatch_kind: Some("js_dispatch".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("js_dispatch");
+        assert_eq!(by_kind.total_invocations, 1);
+        assert_eq!(by_kind.invocations[0].invocation_id, 10);
+
+        let capped = query_vm(
+            &sdir,
+            "s_m6_vm",
+            &VmQuery {
+                limit: Some(1),
+                ..VmQuery::default()
+            },
+        )
+        .expect("capped");
+        assert_eq!(capped.total_invocations, 2);
+        assert_eq!(capped.invocations.len(), 1);
+    }
+
+    #[test]
+    fn m6_fingerprints_script_attribution_and_canvas_creator_backfill() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_m6_fp");
+        fs::create_dir_all(&sdir).expect("mkdir");
+
+        let long_script = "https://cdn.example.test/scripts/fingerprinter/v2/navigator-collector-module-0123456789abcdef.js";
+        let interned_blob = serde_json::to_vec(&json!({
+            "kind": "script_url",
+            "url": long_script
+        }))
+        .expect("blob");
+        let interned_sha = write_blob(&sdir, &interned_blob);
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake-canvas";
+        let png_sha = write_blob(&sdir, png_bytes);
+
+        let manifest = [
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 603,
+                artifact_id: 901,
+                creator_event_id: 1,
+                request_id: 0,
+                kind: ArtifactKind::Unknown,
+                sha256: interned_sha.clone(),
+                byte_length: interned_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{interned_sha}.bin", &interned_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "kind": "script_url" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 603,
+                artifact_id: 902,
+                creator_event_id: 0,
+                request_id: 0,
+                kind: ArtifactKind::CanvasDataUrl,
+                sha256: png_sha.clone(),
+                byte_length: png_bytes.len() as u64,
+                blob_rel_path: format!("blobs/{}/{png_sha}.bin", &png_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "width": 32, "height": 16 })),
+            },
+        ];
+        fs::write(
+            sdir.join("manifest.jsonl"),
+            manifest
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write manifest");
+
+        // Inv 300: non-internal canvas script; Inv 301: internal self-hosted only
+        let mut inv_good = base_event(
+            1,
+            EventCategory::Vm,
+            EventType::JsInvocationStart,
+            Some(r#"{"script_url":"https://app.example.test/canvas-fp.js"}"#),
+        );
+        inv_good.invocation_id = 300;
+        let mut inv_internal = base_event(
+            2,
+            EventCategory::Vm,
+            EventType::JsInvocationStart,
+            Some(r#"{"script_url":"self-hosted"}"#),
+        );
+        inv_internal.invocation_id = 301;
+
+        // 1. Navigator read attributed via interned artifact_id=901
+        let mut fp_nav = base_event(
+            10,
+            EventCategory::Navigator,
+            EventType::PropertyRead,
+            Some(r#"{"op":"Navigator.userAgent"}"#),
+        );
+        fp_nav.site_id = 1;
+        fp_nav.artifact_id = 901;
+
+        // 2. WebGL call attributed via inline JSON script
+        let mut fp_gl = base_event(
+            11,
+            EventCategory::WebGl,
+            EventType::ApiCall,
+            Some(r#"{"op":"WebGLRenderingContext.getParameter","script":"https://app.example.test/gl.js"}"#),
+        );
+        fp_gl.site_id = 2;
+
+        // 3. Canvas toDataURL attributed via invocation_id=300 fallback + backfills canvas artifact creator_event_id
+        let mut fp_canvas = base_event(
+            42,
+            EventCategory::Canvas,
+            EventType::ApiCall,
+            Some(r#"{"op":"HTMLCanvasElement.toDataURL"}"#),
+        );
+        fp_canvas.site_id = 3;
+        fp_canvas.artifact_id = 902;
+        fp_canvas.invocation_id = 300;
+
+        // 4. WebAudio call on internal-only invocation 301 must NOT attribute "self-hosted"
+        let mut fp_audio = base_event(
+            43,
+            EventCategory::WebAudio,
+            EventType::ApiCall,
+            Some(r#"{"op":"AudioContext.createOscillator"}"#),
+        );
+        fp_audio.site_id = 4;
+        fp_audio.invocation_id = 301;
+
+        fs::write(
+            sdir.join("events.jsonl"),
+            [inv_good, inv_internal, fp_nav, fp_gl, fp_canvas, fp_audio]
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write events");
+
+        let res = query_fingerprints(&sdir, "s_m6_fp", &FingerprintQuery::default())
+            .expect("fingerprints");
+        assert_eq!(res.total_hits, 4);
+        assert!(res.scripts.iter().any(|s| s.script_url == long_script));
+        assert!(
+            res.scripts
+                .iter()
+                .any(|s| s.script_url == "https://app.example.test/gl.js")
+        );
+        assert!(
+            res.scripts
+                .iter()
+                .any(|s| s.script_url == "https://app.example.test/canvas-fp.js")
+        );
+        assert!(!res.scripts.iter().any(|s| s.script_url == "self-hosted"));
+
+        assert_eq!(res.canvas_artifacts.len(), 1);
+        assert_eq!(res.canvas_artifacts[0].creator_event_id, 42);
+        assert_eq!(
+            res.canvas_artifacts[0]
+                .metadata
+                .get("script_url")
+                .and_then(Value::as_str),
+            Some("https://app.example.test/canvas-fp.js")
+        );
+    }
+
+    #[test]
+    fn m6_sources_reads_origin_fallback_and_searches_cached_deob() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_m6_src");
+        fs::create_dir_all(sdir.join("derived").join("deob")).expect("mkdir");
+
+        let raw_js = b"const _s = [0x11, 0x22]; function f() { return _s[0]; }";
+        let sha = write_blob(&sdir, raw_js);
+
+        let entry = ArtifactManifestEntry {
+            schema: "foxtrace.artifact.v1".to_owned(),
+            session_id: 604,
+            artifact_id: 1,
+            creator_event_id: 1,
+            request_id: 0,
+            kind: ArtifactKind::JavaScript,
+            sha256: sha.clone(),
+            byte_length: raw_js.len() as u64,
+            blob_rel_path: format!("blobs/{}/{sha}.bin", &sha[..2]),
+            deduplicated: false,
+            metadata: Some(json!({
+                "url": "https://app.example.test/obf.js",
+                "origin": "eval"
+            })),
+        };
+        fs::write(
+            sdir.join("manifest.jsonl"),
+            serde_json::to_string(&entry).expect("manifest"),
+        )
+        .expect("write manifest");
+
+        fs::write(
+            sdir.join("derived").join("deob").join(format!("{sha}.json")),
+            serde_json::to_vec(&json!({
+                "original_bytes": raw_js.len(),
+                "parse_errors": [],
+                "facts": {
+                    "symbol_count": 2,
+                    "functions": [],
+                    "call_sites": [],
+                    "strings": [],
+                    "vm_dispatchers": []
+                },
+                "transforms": {
+                    "passes_run": 1,
+                    "constants_folded": 0,
+                    "string_arrays_decoded": 1,
+                    "string_lookups_replaced": 1,
+                    "member_accesses_simplified": 0
+                },
+                "deobfuscated_code": "const ep = \"/api/secret_endpoint_marker\";",
+                "pretty_code": "const ep = \"/api/secret_endpoint_marker\";\n",
+                "offset_map": []
+            }))
+            .expect("deob json"),
+        )
+        .expect("write cached deob");
+
+        let list_res =
+            list_and_search_sources(&sdir, &SourcesQuery::default()).expect("list sources");
+        assert_eq!(list_res.total, 1);
+        assert_eq!(list_res.items[0].origin_kind, "eval");
+
+        let search_res = list_and_search_sources(
+            &sdir,
+            &SourcesQuery {
+                search: Some("secret_endpoint_marker".to_owned()),
+                ..SourcesQuery::default()
+            },
+        )
+        .expect("search cached deob");
+        assert_eq!(search_res.total, 1);
+        assert!(
+            search_res.items[0]
+                .match_snippets
+                .iter()
+                .any(|s| s.starts_with("[deob] L1:") && s.contains("secret_endpoint_marker"))
+        );
     }
 }

@@ -600,7 +600,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "query_vm_dispatch",
-            "description": "Query M3 SpiderMonkey Wasm br_table/call_indirect and JS dispatch observations with invocation_id -> request_id correlations.",
+            "description": "Query M3 SpiderMonkey Wasm br_table/call_indirect and JS dispatch observations with invocation_id -> request_id correlations (excludes browser-internal/self-hosted URLs by default).",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id"],
@@ -610,6 +610,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "module_hash": { "type": "string" },
                     "invocation_id": { "type": "integer" },
                     "tab_id": { "type": "integer" },
+                    "include_internal": { "type": "boolean" },
                     "offset": { "type": "integer" },
                     "limit": { "type": "integer" }
                 }
@@ -1055,7 +1056,17 @@ mod tests {
             json!({ "session_id": sid, "dispatch_kind": "br_table" }),
         );
         assert_eq!(vm["total"], 1);
+        assert_eq!(vm["total_invocations"], 1);
         assert_eq!(vm["observations"][0]["linked_request_ids"][0], 55);
+
+        let vm_tool_schema = tools
+            .iter()
+            .find(|t| t["name"] == "query_vm_dispatch")
+            .expect("query_vm_dispatch schema");
+        assert_eq!(
+            vm_tool_schema["inputSchema"]["properties"]["include_internal"]["type"],
+            "boolean"
+        );
 
         let armed = call_tool(
             &server,

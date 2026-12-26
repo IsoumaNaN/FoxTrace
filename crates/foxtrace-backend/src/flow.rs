@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use foxtrace_proto::event::EventType;
@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::error::ApiError;
 use crate::store::{index_manifest_by_id, load_manifest, load_session_events};
-use crate::traffic::{RedirectHop, StackFrame, aggregate_requests};
+use crate::traffic::{RedirectHop, StackFrame, aggregate_requests_with_aliases};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowNode {
@@ -53,11 +53,14 @@ fn short_url_label(url: &str) -> String {
         .to_owned()
 }
 
-pub fn build_flow_graph(session_dir: &Path) -> Result<FlowGraphResponse, ApiError> {
+fn build_flow_graph_with_aliases(
+    session_dir: &Path,
+) -> Result<(FlowGraphResponse, HashMap<u64, u64>), ApiError> {
     let events = load_session_events(session_dir)?;
     let manifest = load_manifest(session_dir)?;
     let manifest_by_id = index_manifest_by_id(&manifest);
-    let requests = aggregate_requests(session_dir, &events, &manifest_by_id);
+    let (requests, aliases) =
+        aggregate_requests_with_aliases(session_dir, &events, &manifest_by_id);
 
     let mut nodes: BTreeMap<String, FlowNode> = BTreeMap::new();
     let mut edge_set: BTreeSet<(String, String, String)> = BTreeSet::new();
@@ -196,21 +199,29 @@ pub fn build_flow_graph(session_dir: &Path) -> Result<FlowGraphResponse, ApiErro
         .map(|(from, to, kind)| FlowEdge { from, to, kind })
         .collect();
 
-    Ok(FlowGraphResponse {
-        nodes: nodes.into_values().collect(),
-        edges,
-        lineages,
-    })
+    Ok((
+        FlowGraphResponse {
+            nodes: nodes.into_values().collect(),
+            edges,
+            lineages,
+        },
+        aliases,
+    ))
+}
+
+pub fn build_flow_graph(session_dir: &Path) -> Result<FlowGraphResponse, ApiError> {
+    Ok(build_flow_graph_with_aliases(session_dir)?.0)
 }
 
 pub fn trace_request_lineage(
     session_dir: &Path,
     request_id: u64,
 ) -> Result<RequestLineage, ApiError> {
-    let graph = build_flow_graph(session_dir)?;
+    let (graph, aliases) = build_flow_graph_with_aliases(session_dir)?;
+    let canonical_id = aliases.get(&request_id).copied().unwrap_or(request_id);
     graph
         .lineages
         .into_iter()
-        .find(|l| l.request_id == request_id)
+        .find(|l| l.request_id == canonical_id)
         .ok_or_else(|| ApiError::NotFound(format!("request {request_id} lineage not found")))
 }

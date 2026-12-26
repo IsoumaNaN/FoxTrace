@@ -268,3 +268,100 @@ async fn artifact_oversized_wrong_token_and_aborted_stream_refusals() -> Result<
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn artifact_fast_path_burst_and_large_streaming_dedup() -> Result<(), Box<dyn Error>> {
+    let (dir, pipe) = temp_session("burst-large")?;
+    let token = generate_token()?;
+    let session_id = 0xCAFE_0003u64;
+
+    let config = ReceiverConfig {
+        pipe_name: pipe.clone(),
+        token,
+        session_id,
+        session_dir: dir.clone(),
+        max_bytes: 2 * 1024 * 1024,
+        drain_timeout_ms: 2000,
+    };
+
+    let server = ArtifactReceiverServer::bind(config)?;
+    let (tx_stop, rx_stop) = watch::channel(false);
+    let srv_task = tokio::spawn(async move { server.serve(rx_stop).await });
+
+    let mut client = open_pipe_client_with_retry(&pipe, Duration::from_secs(2)).await?;
+    client
+        .write_all(&LocalIpcHello::new(session_id, token).to_bytes())
+        .await?;
+
+    // 1. Burst 280 small artifacts (<= 256 KiB fast path) across 40 unique payloads (240 dedups)
+    //    to also cross the 256-commit periodic sync_data boundary.
+    let mut ack_buf = [0u8; ARTIFACT_ACK_SIZE];
+    for i in 0..280u64 {
+        let bucket = i % 40;
+        let body = format!(r#"{{"header_bucket":{bucket},"val":"synthetic-payload"}}"#);
+        let expected_sha: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+        let hdr = make_frame(
+            session_id,
+            1000 + i,
+            ArtifactKind::HttpRequestBody,
+            0,
+            body.len() as u64,
+        );
+        client.write_all(&hdr.to_bytes()).await?;
+        client.write_all(body.as_bytes()).await?;
+        client.flush().await?;
+        client.read_exact(&mut ack_buf).await?;
+        let ack = ArtifactAck::from_bytes(&ack_buf);
+        assert_eq!(ack.status, ArtifactAckStatus::OK);
+        assert_eq!(ack.artifact_id, 1000 + i);
+        assert_eq!(ack.sha256, expected_sha);
+    }
+
+    // 2. Large (> 256 KiB) streamed artifact + duplicate hitting known_blobs dedup
+    let large_body: Vec<u8> = (0..300_000usize).map(|i| ((i * 31) % 251) as u8).collect();
+    let large_sha: [u8; 32] = Sha256::digest(&large_body).into();
+    let large_hex = hex::encode(large_sha);
+    for aid in [5001u64, 5002u64] {
+        let hdr = make_frame(
+            session_id,
+            aid,
+            ArtifactKind::JavaScript,
+            0,
+            large_body.len() as u64,
+        );
+        client.write_all(&hdr.to_bytes()).await?;
+        client.write_all(&large_body).await?;
+        client.flush().await?;
+        client.read_exact(&mut ack_buf).await?;
+        let ack = ArtifactAck::from_bytes(&ack_buf);
+        assert_eq!(ack.status, ArtifactAckStatus::OK);
+        assert_eq!(ack.artifact_id, aid);
+        assert_eq!(ack.sha256, large_sha);
+    }
+
+    drop(client);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = tx_stop.send(true);
+    let stats = srv_task.await??;
+
+    assert!(stats.clean_shutdown);
+    assert_eq!(stats.committed_artifacts, 282);
+    assert_eq!(stats.deduplicated_artifacts, 241);
+    assert_eq!(stats.refused_artifacts, 0);
+    assert_eq!(
+        fs::read(
+            dir.join("blobs")
+                .join(&large_hex[..2])
+                .join(format!("{large_hex}.bin"))
+        )?,
+        large_body
+    );
+    assert_eq!(fs::read_dir(dir.join("blobs").join(".tmp"))?.count(), 0);
+    let manifest_lines = fs::read_to_string(dir.join("manifest.jsonl"))?
+        .lines()
+        .count();
+    assert_eq!(manifest_lines, 282);
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

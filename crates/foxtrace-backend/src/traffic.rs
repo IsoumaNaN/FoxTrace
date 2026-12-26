@@ -1,19 +1,25 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
 use flate2::read::{GzDecoder, ZlibDecoder};
 use foxtrace_proto::artifact::ArtifactManifestEntry;
-use foxtrace_proto::event::{EventFlags, EventType, StoredEvent};
+use foxtrace_proto::event::{EventCategory, EventFlags, EventType, StoredEvent};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::ApiError;
-use crate::store::{index_manifest_by_id, load_manifest, load_session_events, read_blob_bytes};
+use crate::store::{
+    index_manifest_by_id, load_manifest, load_session_events, parse_truncated_json_string_field,
+    read_blob_bytes,
+};
 
 const MAX_DECOMPRESSED_PREVIEW: usize = 2 * 1024 * 1024;
 const MAX_HEX_PREVIEW_BYTES: usize = 4096;
 const MAX_HEADER_ARTIFACT_BYTES: usize = 512 * 1024;
+const COALESCE_MIN_DELTA_NS: i128 = -50_000_000;
+const COALESCE_MAX_DELTA_NS: i128 = 2_000_000_000;
+const COALESCE_MIN_URL_PREFIX_LEN: usize = 64;
 
 fn deserialize_opt_string_or_u64<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
@@ -165,6 +171,7 @@ pub(crate) struct RequestRecord {
     pub invocation_id: u64,
     pub request_headers: Vec<HeaderEntry>,
     pub response_headers: Vec<HeaderEntry>,
+    pub response_content_type_fallback: Option<String>,
     pub cookies: Vec<CookieEntry>,
     pub redirects: Vec<RedirectHop>,
     pub request_body_artifact_id: u64,
@@ -202,36 +209,50 @@ struct ParsedHeaders {
     full_method: Option<String>,
 }
 
-fn parse_truncated_json_string_field(payload: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = payload.find(&needle)? + needle.len();
-    let rest = &payload[start..];
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in rest.chars() {
-        if escaped {
-            match ch {
-                '"' => out.push('"'),
-                '\\' => out.push('\\'),
-                '/' => out.push('/'),
-                'n' => out.push('\n'),
-                'r' => out.push('\r'),
-                't' => out.push('\t'),
-                other => out.push(other),
-            }
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            break;
-        }
-        out.push(ch);
+/// Detects whether a `ResponseBody` inline payload is MIME content-type metadata
+/// (`"application/json"`, `"text/html; charset=utf-8"`, or `{"content_type":"..."}`)
+/// rather than actual response body bytes, returning the extracted MIME type when so.
+fn extract_mime_content_type_metadata(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    (!out.is_empty()).then_some(out)
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
+            && let Some(obj) = val.as_object()
+            && obj.len() == 1
+            && let Some(ct) = obj.get("content_type").and_then(Value::as_str)
+        {
+            return Some(ct.trim().to_owned());
+        }
+        return None;
+    }
+    if trimmed.contains(['{', '}', '[', ']', '\n', '\r']) {
+        return None;
+    }
+    let (media_type, params) = match trimmed.split_once(';') {
+        Some((mt, p)) => (mt.trim(), Some(p.trim())),
+        None => (trimmed, None),
+    };
+    let (major, minor) = media_type.split_once('/')?;
+    if major.is_empty()
+        || minor.is_empty()
+        || minor.contains('/')
+        || !major.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !major.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || !minor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_' | b'*'))
+    {
+        return None;
+    }
+    if let Some(p) = params
+        && !p.is_empty()
+        && !p.contains('=')
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn parse_headers_payload(payload: &str) -> ParsedHeaders {
@@ -390,7 +411,7 @@ fn parse_set_cookie_header(raw: &str) -> Option<CookieEntry> {
     })
 }
 
-pub(crate) fn parse_stack_frames(payload: &str) -> Vec<StackFrame> {
+pub(crate) fn parse_stack_frames(payload: &str, inline_truncated: bool) -> Vec<StackFrame> {
     if let Ok(val) = serde_json::from_str::<Value>(payload) {
         let arr_opt = val
             .as_array()
@@ -433,17 +454,30 @@ pub(crate) fn parse_stack_frames(payload: &str) -> Vec<StackFrame> {
         }
     }
     // Fallback text format: `funcName@https://example.test/app.js:12:3`
-    let mut frames = Vec::new();
-    for line in payload.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
+    let lines: Vec<&str> = payload
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut frames = Vec::with_capacity(lines.len());
+    for (idx, trimmed) in lines.iter().enumerate() {
+        let has_at = trimmed.contains('@');
         let (fn_name, loc) = trimmed.split_once('@').unwrap_or(("<anonymous>", trimmed));
         let mut parts = loc.rsplitn(3, ':');
-        let col = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let ln = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let url = parts.next().unwrap_or(loc).to_owned();
+        let col_opt = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let ln_opt = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let has_line_col = col_opt.is_some() && ln_opt.is_some();
+        if inline_truncated && idx + 1 == lines.len() && !has_at && !has_line_col {
+            // Drop trailing truncated inline fragment (e.g. `...\nval`) instead of faking a URL.
+            continue;
+        }
+        let col = col_opt.unwrap_or(0);
+        let ln = ln_opt.unwrap_or(0);
+        let url = if has_line_col {
+            parts.next().unwrap_or(loc).to_owned()
+        } else {
+            loc.to_owned()
+        };
         frames.push(StackFrame {
             function_name: if fn_name.is_empty() {
                 "<anonymous>".to_owned()
@@ -459,16 +493,187 @@ pub(crate) fn parse_stack_frames(payload: &str) -> Vec<StackFrame> {
     frames
 }
 
-pub(crate) fn aggregate_requests(
+fn normalized_method(method: &str) -> &str {
+    if method.is_empty() { "GET" } else { method }
+}
+
+fn urls_match_for_coalesce(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_http = a.starts_with("http://") || a.starts_with("https://");
+    let b_http = b.starts_with("http://") || b.starts_with("https://");
+    if !(a_http && b_http) {
+        return false;
+    }
+    let (shorter, longer) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    shorter.len() >= COALESCE_MIN_URL_PREFIX_LEN && longer.starts_with(shorter)
+}
+
+fn merge_low_into_high(high: &mut RequestRecord, low: RequestRecord) {
+    if low.url.len() > high.url.len() {
+        high.url = low.url;
+    }
+    if high.method.is_empty() && !low.method.is_empty() {
+        high.method = low.method;
+    }
+    if high.tab_id == 0 && low.tab_id != 0 {
+        high.tab_id = low.tab_id;
+    }
+    if high.frame_id == 0 && low.frame_id != 0 {
+        high.frame_id = low.frame_id;
+    }
+    if high.resource_type == 0 && low.resource_type != 0 {
+        high.resource_type = low.resource_type;
+    }
+    if high.status_code == 0 && low.status_code != 0 {
+        high.status_code = low.status_code;
+    }
+    if low.started_ns > 0 && (high.started_ns == 0 || low.started_ns < high.started_ns) {
+        high.started_ns = low.started_ns;
+    }
+    high.completed_ns = high.completed_ns.max(low.completed_ns);
+    if high.encoded_data_length == 0 && low.encoded_data_length != 0 {
+        high.encoded_data_length = low.encoded_data_length;
+    }
+    if high.decoded_body_length == 0 && low.decoded_body_length != 0 {
+        high.decoded_body_length = low.decoded_body_length;
+    }
+    high.from_cache |= low.from_cache;
+    high.from_service_worker |= low.from_service_worker;
+    high.failed |= low.failed;
+    if high.error_code == 0 && low.error_code != 0 {
+        high.error_code = low.error_code;
+    }
+    if high.request_headers.is_empty() && !low.request_headers.is_empty() {
+        high.request_headers = low.request_headers;
+    }
+    if high.request_body_artifact_id == 0 && low.request_body_artifact_id != 0 {
+        high.request_body_artifact_id = low.request_body_artifact_id;
+    }
+    if high.request_body_inline.is_none() && low.request_body_inline.is_some() {
+        high.request_body_inline = low.request_body_inline;
+    }
+    high.response_headers.extend(low.response_headers);
+    if high.response_content_type_fallback.is_none() {
+        high.response_content_type_fallback = low.response_content_type_fallback;
+    }
+    if high.response_body_artifact_id == 0 && low.response_body_artifact_id != 0 {
+        high.response_body_artifact_id = low.response_body_artifact_id;
+    }
+    if high.response_body_inline.is_none() && low.response_body_inline.is_some() {
+        high.response_body_inline = low.response_body_inline;
+    }
+    high.cookies.extend(low.cookies);
+    high.redirects.extend(low.redirects);
+    high.event_seqs.extend(low.event_seqs);
+    high.event_seqs.sort_unstable();
+    high.event_seqs.dedup();
+}
+
+fn coalesce_orphaned_high_id_requests(
+    map: &mut BTreeMap<u64, RequestRecord>,
+) -> HashMap<u64, u64> {
+    let max_low_id = u64::from(u32::MAX);
+    let mut orphan_highs: Vec<(u64, u64)> = map
+        .values()
+        .filter(|r| {
+            r.request_id > max_low_id
+                && r.status_code == 0
+                && r.completed_ns == 0
+                && !r.failed
+                && !r.is_websocket
+                && !r.url.is_empty()
+        })
+        .map(|r| (r.started_ns, r.request_id))
+        .collect();
+    orphan_highs.sort_unstable();
+
+    let candidate_lows: Vec<u64> = map
+        .values()
+        .filter(|r| {
+            r.request_id <= max_low_id
+                && (r.status_code != 0 || r.completed_ns != 0 || r.failed)
+                && r.invocation_id == 0
+                && r.initiator_stack.is_empty()
+                && !r.is_websocket
+                && !r.url.is_empty()
+        })
+        .map(|r| r.request_id)
+        .collect();
+
+    let mut consumed_lows: HashSet<u64> = HashSet::new();
+    let mut aliases: HashMap<u64, u64> = HashMap::new();
+
+    for (_, high_id) in orphan_highs {
+        let Some(high_ref) = map.get(&high_id) else {
+            continue;
+        };
+        let high_method = normalized_method(&high_ref.method);
+        let mut best_match: Option<(u128, u64)> = None;
+
+        for &low_id in &candidate_lows {
+            if consumed_lows.contains(&low_id) {
+                continue;
+            }
+            let Some(low_ref) = map.get(&low_id) else {
+                continue;
+            };
+            if normalized_method(&low_ref.method) != high_method {
+                continue;
+            }
+            let tab_ok =
+                high_ref.tab_id == 0 || low_ref.tab_id == 0 || high_ref.tab_id == low_ref.tab_id;
+            let frame_ok = high_ref.frame_id == 0
+                || low_ref.frame_id == 0
+                || high_ref.frame_id == low_ref.frame_id;
+            if !tab_ok || !frame_ok {
+                continue;
+            }
+            if !urls_match_for_coalesce(&high_ref.url, &low_ref.url) {
+                continue;
+            }
+            let delta = i128::from(low_ref.started_ns) - i128::from(high_ref.started_ns);
+            if !(COALESCE_MIN_DELTA_NS..=COALESCE_MAX_DELTA_NS).contains(&delta) {
+                continue;
+            }
+            let dist = delta.unsigned_abs();
+            let is_better = match best_match {
+                None => true,
+                Some((best_dist, best_id)) => (dist, low_id) < (best_dist, best_id),
+            };
+            if is_better {
+                best_match = Some((dist, low_id));
+            }
+        }
+
+        if let Some((_, low_id)) = best_match {
+            consumed_lows.insert(low_id);
+            if let Some(low_rec) = map.remove(&low_id)
+                && let Some(high_mut) = map.get_mut(&high_id)
+            {
+                merge_low_into_high(high_mut, low_rec);
+                aliases.insert(low_id, high_id);
+            }
+        }
+    }
+
+    aliases
+}
+
+pub(crate) fn aggregate_requests_with_aliases(
     session_dir: &Path,
     events: &[StoredEvent],
     manifest_by_id: &HashMap<u64, ArtifactManifestEntry>,
-) -> BTreeMap<u64, RequestRecord> {
+) -> (BTreeMap<u64, RequestRecord>, HashMap<u64, u64>) {
     let mut map: BTreeMap<u64, RequestRecord> = BTreeMap::new();
     let mut blob_cache: HashMap<String, Option<String>> = HashMap::new();
 
     for ev in events {
-        if ev.request_id == 0 {
+        if ev.request_id == 0
+            || (ev.category != EventCategory::Network
+                && ev.event_type != EventType::JsInvocationRequest)
+        {
             continue;
         }
         let rec = map.entry(ev.request_id).or_insert_with(|| RequestRecord {
@@ -615,7 +820,13 @@ pub(crate) fn aggregate_requests(
                     rec.response_body_artifact_id = ev.artifact_id;
                 }
                 if !payload.is_empty() {
-                    rec.response_body_inline = Some(payload.to_owned());
+                    if let Some(mime) = extract_mime_content_type_metadata(payload) {
+                        if !mime.is_empty() && rec.response_content_type_fallback.is_none() {
+                            rec.response_content_type_fallback = Some(mime);
+                        }
+                    } else {
+                        rec.response_body_inline = Some(payload.to_owned());
+                    }
                 }
                 if ev.encoded_data_length > 0 {
                     rec.encoded_data_length = ev.encoded_data_length;
@@ -657,8 +868,11 @@ pub(crate) fn aggregate_requests(
                     manifest_by_id,
                     &mut blob_cache,
                 );
+                let inline_truncated =
+                    (ev.flags & EventFlags::PAYLOAD_TRUNCATED) != 0 && hydrated.is_none();
                 let effective = hydrated.as_deref().unwrap_or(payload);
-                rec.initiator_stack.extend(parse_stack_frames(effective));
+                rec.initiator_stack
+                    .extend(parse_stack_frames(effective, inline_truncated));
             }
             EventType::WebSocketOpened => {
                 rec.is_websocket = true;
@@ -713,7 +927,16 @@ pub(crate) fn aggregate_requests(
         }
     }
 
-    map
+    let aliases = coalesce_orphaned_high_id_requests(&mut map);
+    (map, aliases)
+}
+
+pub(crate) fn aggregate_requests(
+    session_dir: &Path,
+    events: &[StoredEvent],
+    manifest_by_id: &HashMap<u64, ArtifactManifestEntry>,
+) -> BTreeMap<u64, RequestRecord> {
+    aggregate_requests_with_aliases(session_dir, events, manifest_by_id).0
 }
 
 impl RequestRecord {
@@ -722,6 +945,7 @@ impl RequestRecord {
             .iter()
             .find(|h| h.name.eq_ignore_ascii_case("content-type"))
             .map(|h| h.value.clone())
+            .or_else(|| self.response_content_type_fallback.clone())
     }
 
     pub(crate) fn response_content_encoding(&self) -> Option<String> {
@@ -767,7 +991,8 @@ impl RequestRecord {
             has_request_body: self.request_body_artifact_id != 0
                 || self.request_body_inline.is_some(),
             has_response_body: self.response_body_artifact_id != 0
-                || self.response_body_inline.is_some(),
+                || self.response_body_inline.is_some()
+                || self.decoded_body_length > 0,
             invocation_id: self.invocation_id,
         }
     }
@@ -802,6 +1027,7 @@ fn build_body_preview(
     artifact_id: u64,
     inline_fallback: Option<&str>,
     encoding_hint: Option<&str>,
+    expected_decoded_len: i64,
     manifest_by_id: &HashMap<u64, ArtifactManifestEntry>,
 ) -> Option<BodyPreview> {
     if artifact_id != 0
@@ -838,15 +1064,29 @@ fn build_body_preview(
             });
         }
     }
-    inline_fallback.map(|text| BodyPreview {
-        artifact_id,
-        sha256: String::new(),
-        byte_length: text.len() as u64,
-        content_encoding: encoding_hint.map(str::to_owned),
-        preview_utf8: Some(text.to_owned()),
-        preview_hex: None,
-        truncated: false,
-    })
+    if let Some(text) = inline_fallback {
+        return Some(BodyPreview {
+            artifact_id,
+            sha256: String::new(),
+            byte_length: text.len() as u64,
+            content_encoding: encoding_hint.map(str::to_owned),
+            preview_utf8: Some(text.to_owned()),
+            preview_hex: None,
+            truncated: false,
+        });
+    }
+    if expected_decoded_len > 0 {
+        return Some(BodyPreview {
+            artifact_id: 0,
+            sha256: String::new(),
+            byte_length: expected_decoded_len as u64,
+            content_encoding: encoding_hint.map(str::to_owned),
+            preview_utf8: None,
+            preview_hex: None,
+            truncated: true,
+        });
+    }
+    None
 }
 
 fn status_matches_filter(status_code: i32, filter: &str) -> bool {
@@ -935,9 +1175,11 @@ pub fn get_request_detail(
     let events = load_session_events(session_dir)?;
     let manifest = load_manifest(session_dir)?;
     let manifest_by_id = index_manifest_by_id(&manifest);
-    let mut requests = aggregate_requests(session_dir, &events, &manifest_by_id);
+    let (mut requests, aliases) =
+        aggregate_requests_with_aliases(session_dir, &events, &manifest_by_id);
+    let canonical_id = aliases.get(&req_id).copied().unwrap_or(req_id);
     let rec = requests
-        .remove(&req_id)
+        .remove(&canonical_id)
         .ok_or_else(|| ApiError::NotFound(format!("request {req_id} not found")))?;
 
     let mut summary = rec.to_summary();
@@ -958,6 +1200,7 @@ pub fn get_request_detail(
         rec.request_body_artifact_id,
         rec.request_body_inline.as_deref(),
         req_enc.as_deref(),
+        0,
         &manifest_by_id,
     );
     let mut response_body = build_body_preview(
@@ -965,6 +1208,7 @@ pub fn get_request_detail(
         rec.response_body_artifact_id,
         rec.response_body_inline.as_deref(),
         resp_enc.as_deref(),
+        rec.decoded_body_length,
         &manifest_by_id,
     );
 
@@ -1224,6 +1468,7 @@ pub fn export_har(session_dir: &Path, redacted: bool) -> Result<Value, ApiError>
             rec.request_body_artifact_id,
             rec.request_body_inline.as_deref(),
             None,
+            0,
             &manifest_by_id,
         );
         let resp_body = build_body_preview(
@@ -1231,6 +1476,7 @@ pub fn export_har(session_dir: &Path, redacted: bool) -> Result<Value, ApiError>
             rec.response_body_artifact_id,
             rec.response_body_inline.as_deref(),
             rec.response_content_encoding().as_deref(),
+            rec.decoded_body_length,
             &manifest_by_id,
         );
 

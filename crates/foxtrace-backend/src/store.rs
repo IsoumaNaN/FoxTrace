@@ -4,10 +4,11 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 
-use foxtrace_proto::artifact::ArtifactManifestEntry;
+use foxtrace_proto::artifact::{ArtifactKind, ArtifactManifestEntry};
 use foxtrace_proto::event::{EventCategory, EventFlags, EventType, StoredEvent};
 use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::ApiError;
 use crate::security::{resolve_blob_path, resolve_existing_session_dir, validate_session_id};
@@ -692,4 +693,165 @@ pub fn get_session_completeness(
 ) -> Result<CompletenessReport, ApiError> {
     let dir = resolve_existing_session_dir(sessions_dir, session_id)?;
     compute_completeness(&dir, session_id, active)
+}
+
+const MAX_INTERNED_URL_BLOB_BYTES: usize = 16 * 1024;
+
+/// Safely extracts a string field from a possibly truncated compact JSON object payload.
+pub(crate) fn parse_truncated_json_string_field(payload: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = payload.find(&needle)? + needle.len();
+    let rest = &payload[start..];
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in rest.chars() {
+        if escaped {
+            match ch {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            break;
+        }
+        out.push(ch);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Loads a full untruncated `script_url` from an interned `ArtifactKind::Unknown` metadata blob
+/// (`{"kind":"script_url","url":"..."}`), memoized by `sha256`.
+pub(crate) fn load_interned_script_url(
+    session_dir: &Path,
+    artifact_id: u64,
+    manifest_by_id: &HashMap<u64, ArtifactManifestEntry>,
+    cache: &mut HashMap<String, Option<String>>,
+) -> Option<String> {
+    if artifact_id == 0 {
+        return None;
+    }
+    let entry = manifest_by_id.get(&artifact_id)?;
+    if entry.kind != ArtifactKind::Unknown {
+        return None;
+    }
+    if let Some(meta_kind) = entry
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("kind"))
+        .and_then(Value::as_str)
+        && meta_kind != "script_url"
+    {
+        return None;
+    }
+    if let Some(cached) = cache.get(&entry.sha256) {
+        return cached.clone();
+    }
+    let loaded = match read_blob_bytes(session_dir, &entry.sha256, MAX_INTERNED_URL_BLOB_BYTES) {
+        Ok((bytes, false)) => serde_json::from_slice::<Value>(&bytes).ok().and_then(|val| {
+            let kind_ok = val
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|k| k == "script_url");
+            if !kind_ok {
+                return None;
+            }
+            val.get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }),
+        _ => None,
+    };
+    cache.insert(entry.sha256.clone(), loaded.clone());
+    loaded
+}
+
+/// Collects deduplicated full source URLs from `manifest.jsonl` (source entries + interned
+/// `script_url` blobs) for unique prefix hydration of truncated inline URLs.
+pub(crate) fn collect_manifest_source_urls(
+    session_dir: &Path,
+    manifest: &[ArtifactManifestEntry],
+    cache: &mut HashMap<String, Option<String>>,
+) -> Vec<String> {
+    let mut urls: HashSet<String> = HashSet::new();
+    for entry in manifest {
+        if matches!(
+            entry.kind,
+            ArtifactKind::JavaScript | ArtifactKind::WorkerJavaScript | ArtifactKind::Wasm
+        ) && let Some(url) = entry
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("url"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            urls.insert(url.to_owned());
+        } else if entry.kind == ArtifactKind::Unknown
+            && entry
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("kind"))
+                .and_then(Value::as_str)
+                == Some("script_url")
+            && let Some(url) = cache
+                .get(&entry.sha256)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let loaded = match read_blob_bytes(
+                        session_dir,
+                        &entry.sha256,
+                        MAX_INTERNED_URL_BLOB_BYTES,
+                    ) {
+                        Ok((bytes, false)) => {
+                            serde_json::from_slice::<Value>(&bytes).ok().and_then(|val| {
+                                val.get("url")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            })
+                        }
+                        _ => None,
+                    };
+                    cache.insert(entry.sha256.clone(), loaded.clone());
+                    loaded
+                })
+        {
+            urls.insert(url);
+        }
+    }
+    let mut out: Vec<String> = urls.into_iter().collect();
+    out.sort();
+    out
+}
+
+/// If `candidate` uniquely prefixes a single longer full URL in `full_urls`, returns that URL.
+pub(crate) fn resolve_unique_url_prefix(candidate: &str, full_urls: &[String]) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut matched: Option<&str> = None;
+    for full in full_urls {
+        if full.len() > trimmed.len() && full.starts_with(trimmed) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(full.as_str());
+        }
+    }
+    matched.map(str::to_owned)
 }

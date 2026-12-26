@@ -138,7 +138,7 @@ fn extract_source_meta(entry: &ArtifactManifestEntry) -> (String, String) {
     let origin_kind = entry
         .metadata
         .as_ref()
-        .and_then(|m| m.get("origin_kind"))
+        .and_then(|m| m.get("origin_kind").or_else(|| m.get("origin")))
         .and_then(Value::as_str)
         .unwrap_or(match entry.kind {
             ArtifactKind::WorkerJavaScript => "worker",
@@ -228,28 +228,53 @@ pub fn list_and_search_sources(
                     continue;
                 }
                 match_count = 1;
-            } else if let Ok((bytes, _)) =
-                read_blob_bytes(session_dir, &entry.sha256, MAX_SOURCE_PREVIEW_BYTES)
-            {
-                let text = String::from_utf8_lossy(&bytes);
+            } else {
                 let needle_lower = pattern.to_ascii_lowercase();
-                for (idx, line) in text.lines().enumerate() {
-                    let hit = match &compiled_re {
-                        Some(re) => re.is_match(line),
-                        None => line.to_ascii_lowercase().contains(&needle_lower),
-                    };
-                    if hit {
-                        match_count += 1;
-                        if match_snippets.len() < MAX_SNIPPETS_PER_SOURCE {
-                            match_snippets.push(format!("L{}: {}", idx + 1, trim_snippet(line)));
+                let mut readable = false;
+                if let Ok((bytes, _)) =
+                    read_blob_bytes(session_dir, &entry.sha256, MAX_SOURCE_PREVIEW_BYTES)
+                {
+                    readable = true;
+                    let text = String::from_utf8_lossy(&bytes);
+                    for (idx, line) in text.lines().enumerate() {
+                        let hit = match &compiled_re {
+                            Some(re) => re.is_match(line),
+                            None => line.to_ascii_lowercase().contains(&needle_lower),
+                        };
+                        if hit {
+                            match_count += 1;
+                            if match_snippets.len() < MAX_SNIPPETS_PER_SOURCE {
+                                match_snippets
+                                    .push(format!("L{}: {}", idx + 1, trim_snippet(line)));
+                            }
                         }
                     }
                 }
-                if match_count == 0 {
+                if has_deobfuscated
+                    && let Ok(raw_deob) =
+                        fs::read_to_string(derived_deob_path(session_dir, &entry.sha256))
+                    && let Ok(deob_val) = serde_json::from_str::<Value>(&raw_deob)
+                    && let Some(deob_code) =
+                        deob_val.get("deobfuscated_code").and_then(Value::as_str)
+                {
+                    readable = true;
+                    for (idx, line) in deob_code.lines().enumerate() {
+                        let hit = match &compiled_re {
+                            Some(re) => re.is_match(line),
+                            None => line.to_ascii_lowercase().contains(&needle_lower),
+                        };
+                        if hit {
+                            match_count += 1;
+                            if match_snippets.len() < MAX_SNIPPETS_PER_SOURCE {
+                                match_snippets
+                                    .push(format!("[deob] L{}: {}", idx + 1, trim_snippet(line)));
+                            }
+                        }
+                    }
+                }
+                if !readable || match_count == 0 {
                     continue;
                 }
-            } else {
-                continue;
             }
         }
 

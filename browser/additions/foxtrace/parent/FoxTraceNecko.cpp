@@ -81,6 +81,114 @@ std::string EscapeJson(std::string_view aInput, size_t aMaxLen) {
   return out;
 }
 
+size_t NeckoUtf8CharLen(std::string_view aInput, size_t aPos) noexcept {
+  if (aPos >= aInput.size()) {
+    return 0u;
+  }
+  const unsigned char c = static_cast<unsigned char>(aInput[aPos]);
+  if (c < 0x80u) {
+    return 1u;
+  }
+  size_t expected = 0u;
+  if ((c & 0xE0u) == 0xC0u) {
+    expected = 2u;
+  } else if ((c & 0xF0u) == 0xE0u) {
+    expected = 3u;
+  } else if ((c & 0xF8u) == 0xF0u) {
+    expected = 4u;
+  } else {
+    return 0u;
+  }
+  if (aPos + expected > aInput.size()) {
+    return 0u;
+  }
+  for (size_t k = 1u; k < expected; ++k) {
+    if ((static_cast<unsigned char>(aInput[aPos + k]) & 0xC0u) != 0x80u) {
+      return 0u;
+    }
+  }
+  return expected;
+}
+
+std::string NeckoEscapeJsonToFit(std::string_view aInput,
+                                 size_t aMaxEscapedBytes) {
+  std::string out;
+  out.reserve(aInput.size() < aMaxEscapedBytes ? aInput.size()
+                                               : aMaxEscapedBytes);
+  size_t i = 0;
+  while (i < aInput.size()) {
+    const unsigned char c = static_cast<unsigned char>(aInput[i]);
+    if (c >= 0x80u) {
+      const size_t seqLen = NeckoUtf8CharLen(aInput, i);
+      if (seqLen == 0u) {
+        if (out.size() + 1u > aMaxEscapedBytes) {
+          break;
+        }
+        out.push_back('?');
+        ++i;
+        continue;
+      }
+      if (out.size() + seqLen > aMaxEscapedBytes) {
+        break;
+      }
+      out.append(aInput.data() + i, seqLen);
+      i += seqLen;
+      continue;
+    }
+    char esc[8];
+    const char* chunk = nullptr;
+    size_t chunkLen = 0;
+    switch (c) {
+      case '"':
+        chunk = "\\\"";
+        chunkLen = 2u;
+        break;
+      case '\\':
+        chunk = "\\\\";
+        chunkLen = 2u;
+        break;
+      case '\b':
+        chunk = "\\b";
+        chunkLen = 2u;
+        break;
+      case '\f':
+        chunk = "\\f";
+        chunkLen = 2u;
+        break;
+      case '\n':
+        chunk = "\\n";
+        chunkLen = 2u;
+        break;
+      case '\r':
+        chunk = "\\r";
+        chunkLen = 2u;
+        break;
+      case '\t':
+        chunk = "\\t";
+        chunkLen = 2u;
+        break;
+      default:
+        if (c < 0x20u) {
+          const int n =
+              std::snprintf(esc, sizeof(esc), "\\u%04x", static_cast<unsigned>(c));
+          chunk = esc;
+          chunkLen = n > 0 ? static_cast<size_t>(n) : 0u;
+        } else {
+          esc[0] = static_cast<char>(c);
+          chunk = esc;
+          chunkLen = 1u;
+        }
+        break;
+    }
+    if (out.size() + chunkLen > aMaxEscapedBytes) {
+      break;
+    }
+    out.append(chunk, chunkLen);
+    ++i;
+  }
+  return out;
+}
+
 void ResolveLoadInfoIds(nsILoadInfo* aLoadInfo, uint32_t& aOutTabId,
                         uint64_t& aOutFrameId,
                         uint16_t& aOutResourceType) noexcept {
@@ -337,11 +445,24 @@ class FoxTraceTeeSink final : public nsIOutputStream,
           truncated ? EventFlags::kPayloadTruncated : 0u);
     }
 
+    std::string inlineMeta;
+    if (!mContentType.empty()) {
+      // Emit structured JSON {"content_type":"..."} (<= 128B) instead of a
+      // bare MIME string so ResponseBody inline metadata can never be
+      // mistaken for response body bytes when artId == 0.
+      constexpr size_t kContentTypeJsonOverhead = 19u;  // {"content_type":""}
+      inlineMeta.reserve(kInlinePayloadSize);
+      inlineMeta = "{\"content_type\":\"";
+      inlineMeta += NeckoEscapeJsonToFit(
+          mContentType, kInlinePayloadSize - kContentTypeJsonOverhead);
+      inlineMeta += "\"}";
+    }
+
     FoxTraceParentService::Get().EmitNetworkEvent(
         EventType::ResponseBody, mChannelId, mTabId, mFrameId, 0,
         NS_FAILED(aStatus) ? static_cast<int32_t>(aStatus) : 0,
         static_cast<int64_t>(totalSeen), static_cast<int64_t>(totalSeen),
-        mResourceType, flags, mContentType, artId);
+        mResourceType, flags, inlineMeta, artId);
     return NS_OK;
   }
 

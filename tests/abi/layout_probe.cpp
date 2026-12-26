@@ -199,7 +199,8 @@ int RunSelfTests() {
     check(drained == kThreads * kPerThread,
           "consumer must drain all 800 records");
 
-    // Fill ring to capacity (4096), verify 4097th drops non-blockingly.
+    // Fill ring to capacity (kRingSlotCount = 32768), verify next push drops non-blockingly.
+    check(kRingSlotCount == 32768u, "kRingSlotCount must be 32768");
     for (size_t i = 0; i < kRingSlotCount; ++i) {
       EventRecord r{};
       check(ring->TryPush(r) == PushResult::Ok,
@@ -207,14 +208,14 @@ int RunSelfTests() {
     }
     EventRecord overflowRec{};
     check(ring->TryPush(overflowRec) == PushResult::Full,
-          "4097th push must return Full");
+          "push past capacity must return Full");
 
     uint64_t firstSeq = 0, lastSeq = 0, dropped = 0;
     ring->SnapshotLedger(firstSeq, lastSeq, dropped);
     check(firstSeq == 1 && lastSeq == (800u + kRingSlotCount) && dropped == 1u,
           "ledger must reflect exact written & dropped counts");
 
-    // Drain all 4096 back to empty.
+    // Drain all kRingSlotCount back to empty.
     const size_t drainedFull =
         consumer.Drain(kRingSlotCount, [](const EventRecord&) {});
     check(drainedFull == kRingSlotCount,

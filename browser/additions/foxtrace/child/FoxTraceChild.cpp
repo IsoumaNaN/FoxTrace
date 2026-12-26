@@ -24,11 +24,13 @@
 #include "js/SavedFrameAPI.h"
 #include "js/SourceText.h"
 #include "js/Stack.h"
+#include "jsapi.h"
 #include "jsfriendapi.h"
 #include "mozilla/dom/BrowsingContext.h"
 #include "mozilla/dom/Document.h"
 #include "mozilla/dom/ScriptSettings.h"
 #include "mozilla/ipc/SharedMemoryHandle.h"
+#include "nsContentUtils.h"
 #include "nsIPrincipal.h"
 #include "nsPIDOMWindow.h"
 #include "nsThreadUtils.h"
@@ -83,6 +85,273 @@ std::string EscapeJsonString(std::string_view aInput, size_t aMaxLen) {
     }
   }
   return out;
+}
+
+std::string_view TruncateUtf8View(std::string_view aInput,
+                                  size_t aMaxBytes) noexcept {
+  if (aInput.size() <= aMaxBytes) {
+    return aInput;
+  }
+  size_t len = aMaxBytes;
+  while (len > 0 &&
+         (static_cast<unsigned char>(aInput[len]) & 0xC0u) == 0x80u) {
+    --len;
+  }
+  return aInput.substr(0, len);
+}
+
+size_t Utf8CharLen(std::string_view aInput, size_t aPos) noexcept {
+  if (aPos >= aInput.size()) {
+    return 0u;
+  }
+  const unsigned char c = static_cast<unsigned char>(aInput[aPos]);
+  if (c < 0x80u) {
+    return 1u;
+  }
+  size_t expected = 0u;
+  if ((c & 0xE0u) == 0xC0u) {
+    expected = 2u;
+  } else if ((c & 0xF0u) == 0xE0u) {
+    expected = 3u;
+  } else if ((c & 0xF8u) == 0xF0u) {
+    expected = 4u;
+  } else {
+    return 0u;
+  }
+  if (aPos + expected > aInput.size()) {
+    return 0u;
+  }
+  for (size_t k = 1u; k < expected; ++k) {
+    if ((static_cast<unsigned char>(aInput[aPos + k]) & 0xC0u) != 0x80u) {
+      return 0u;
+    }
+  }
+  return expected;
+}
+
+std::string EscapeJsonToFit(std::string_view aInput, size_t aMaxEscapedBytes,
+                            bool* aOutTruncated = nullptr) {
+  if (aOutTruncated) {
+    *aOutTruncated = false;
+  }
+  std::string out;
+  out.reserve(aInput.size() < aMaxEscapedBytes ? aInput.size()
+                                               : aMaxEscapedBytes);
+  size_t i = 0;
+  while (i < aInput.size()) {
+    const unsigned char ch = static_cast<unsigned char>(aInput[i]);
+    if (ch >= 0x80u) {
+      const size_t seqLen = Utf8CharLen(aInput, i);
+      if (seqLen == 0u) {
+        if (out.size() + 1u > aMaxEscapedBytes) {
+          if (aOutTruncated) {
+            *aOutTruncated = true;
+          }
+          break;
+        }
+        out.push_back('?');
+        ++i;
+        continue;
+      }
+      if (out.size() + seqLen > aMaxEscapedBytes) {
+        if (aOutTruncated) {
+          *aOutTruncated = true;
+        }
+        break;
+      }
+      out.append(aInput.data() + i, seqLen);
+      i += seqLen;
+      continue;
+    }
+    char esc[8];
+    const char* chunk = nullptr;
+    size_t chunkLen = 0;
+    switch (ch) {
+      case '"':
+        chunk = "\\\"";
+        chunkLen = 2u;
+        break;
+      case '\\':
+        chunk = "\\\\";
+        chunkLen = 2u;
+        break;
+      case '\b':
+        chunk = "\\b";
+        chunkLen = 2u;
+        break;
+      case '\f':
+        chunk = "\\f";
+        chunkLen = 2u;
+        break;
+      case '\n':
+        chunk = "\\n";
+        chunkLen = 2u;
+        break;
+      case '\r':
+        chunk = "\\r";
+        chunkLen = 2u;
+        break;
+      case '\t':
+        chunk = "\\t";
+        chunkLen = 2u;
+        break;
+      default:
+        if (ch < 0x20u) {
+          const int n = std::snprintf(esc, sizeof(esc), "\\u%04x",
+                                      static_cast<unsigned>(ch));
+          chunk = esc;
+          chunkLen = n > 0 ? static_cast<size_t>(n) : 0u;
+        } else {
+          esc[0] = static_cast<char>(ch);
+          chunk = esc;
+          chunkLen = 1u;
+        }
+        break;
+    }
+    if (out.size() + chunkLen > aMaxEscapedBytes) {
+      if (aOutTruncated) {
+        *aOutTruncated = true;
+      }
+      break;
+    }
+    out.append(chunk, chunkLen);
+    ++i;
+  }
+  return out;
+}
+
+bool AsciiStartsWithIgnoreCase(std::string_view aText,
+                               std::string_view aPrefix) noexcept {
+  if (aText.size() < aPrefix.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < aPrefix.size(); ++i) {
+    unsigned char a = static_cast<unsigned char>(aText[i]);
+    unsigned char b = static_cast<unsigned char>(aPrefix[i]);
+    if (a >= 'A' && a <= 'Z') {
+      a = static_cast<unsigned char>(a - 'A' + 'a');
+    }
+    if (b >= 'A' && b <= 'Z') {
+      b = static_cast<unsigned char>(b - 'A' + 'a');
+    }
+    if (a != b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsBrowserInternalUrl(std::string_view aUrl) noexcept {
+  while (!aUrl.empty() &&
+         (aUrl.front() == ' ' || aUrl.front() == '\t' ||
+          aUrl.front() == '\r' || aUrl.front() == '\n')) {
+    aUrl.remove_prefix(1u);
+  }
+  while (!aUrl.empty() &&
+         (aUrl.back() == ' ' || aUrl.back() == '\t' ||
+          aUrl.back() == '\r' || aUrl.back() == '\n')) {
+    aUrl.remove_suffix(1u);
+  }
+  if (aUrl.empty()) {
+    return false;
+  }
+  if (AsciiStartsWithIgnoreCase(aUrl, "resource://") ||
+      AsciiStartsWithIgnoreCase(aUrl, "chrome://") ||
+      AsciiStartsWithIgnoreCase(aUrl, "moz-src://") ||
+      AsciiStartsWithIgnoreCase(aUrl, "moz-extension://") ||
+      AsciiStartsWithIgnoreCase(aUrl, "about:") ||
+      AsciiStartsWithIgnoreCase(aUrl, "self-hosted")) {
+    return true;
+  }
+  if (AsciiStartsWithIgnoreCase(aUrl, "file://")) {
+    std::string normalized;
+    normalized.reserve(aUrl.size());
+    for (char ch : aUrl) {
+      const unsigned char c = static_cast<unsigned char>(ch);
+      if (c == '\\') {
+        normalized.push_back('/');
+      } else if (c >= 'A' && c <= 'Z') {
+        normalized.push_back(static_cast<char>(c - 'A' + 'a'));
+      } else {
+        normalized.push_back(ch);
+      }
+    }
+    if (normalized.find("/builtin-addons/") != std::string::npos ||
+        normalized.find("/browser/chrome/") != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Captures the topmost scripted JS caller URL on the cold first-hit / armed
+// path using JS::DescribeScriptedCaller. Never throws or clobbers an existing
+// pending JS exception.
+std::string CaptureTopCallerScriptUrl(JSContext* aCx) noexcept {
+  JSContext* cx = aCx;
+  if (!cx && nsContentUtils::IsInitialized()) {
+    cx = nsContentUtils::GetCurrentJSContext();
+  }
+  if (!cx || JS_IsExceptionPending(cx)) {
+    return {};
+  }
+  JS::Realm* realm = JS::GetCurrentRealmOrNull(cx);
+  if (!realm || !JS::GetRealmPrincipals(realm)) {
+    return {};
+  }
+  JS::AutoFilename filename;
+  std::string out;
+  if (JS::DescribeScriptedCaller(&filename, cx)) {
+    const char* raw = filename.get();
+    if (raw && raw[0] != '\0') {
+      const size_t rawLen =
+          strnlen(raw, FoxTraceChild::kMaxInternedUrlBytes + 4u);
+      const std::string_view clipped = TruncateUtf8View(
+          std::string_view(raw, rawLen), FoxTraceChild::kMaxInternedUrlBytes);
+      out.assign(clipped.data(), clipped.size());
+    }
+  }
+  if (JS_IsExceptionPending(cx)) {
+    JS_ClearPendingException(cx);
+  }
+  return out;
+}
+
+void FormatOpAndScriptPayload(FoxTraceChild& aChild, EventRecord& aRecord,
+                              std::string_view aOpName,
+                              std::string_view aScriptUrl,
+                              bool aAllowUrlIntern) noexcept {
+  if (aOpName.empty()) {
+    return;
+  }
+  if (aScriptUrl.empty()) {
+    constexpr size_t kOpOnlyOverhead = 9u;  // {"op":""}
+    std::string payload = "{\"op\":\"";
+    payload += EscapeJsonToFit(aOpName, kInlinePayloadSize - kOpOnlyOverhead);
+    payload += "\"}";
+    SetInlineUtf8(aRecord, payload);
+    return;
+  }
+  // Overhead of {"op":"","script":""} is 21 bytes; keep valid JSON <= 128B.
+  constexpr size_t kOpScriptOverhead = 21u;
+  constexpr size_t kMaxOpEscaped = 80u;
+  const std::string escOp = EscapeJsonToFit(aOpName, kMaxOpEscaped);
+  const size_t scriptBudget =
+      kInlinePayloadSize - kOpScriptOverhead - escOp.size();
+  bool scriptTruncated = false;
+  const std::string escScript =
+      EscapeJsonToFit(aScriptUrl, scriptBudget, &scriptTruncated);
+  if (scriptTruncated && aAllowUrlIntern && aRecord.header.artifact_id == 0u) {
+    aRecord.header.artifact_id = aChild.InternScriptUrlArtifact(aScriptUrl);
+  }
+  std::string payload;
+  payload.reserve(kOpScriptOverhead + escOp.size() + escScript.size());
+  payload += "{\"op\":\"";
+  payload += escOp;
+  payload += "\",\"script\":\"";
+  payload += escScript;
+  payload += "\"}";
+  SetInlineUtf8(aRecord, payload);
 }
 
 std::string BytesToLowerHex(const uint8_t* aData, size_t aLen) {
@@ -228,8 +497,10 @@ void OnSpiderMonkeyRuntimeSite(EventCategory aCategory, EventType aType,
   rec.header.event_type = static_cast<uint16_t>(aType);
   rec.header.site_id = aSiteId;
   rec.header.invocation_id = CurrentInvocationId();
-  if (aOpName) {
-    SetInlineUtf8(rec, std::string_view(aOpName));
+  if (aOpName && aOpName[0] != '\0') {
+    const std::string scriptUrl = CaptureTopCallerScriptUrl(nullptr);
+    FormatOpAndScriptPayload(*child, rec, std::string_view(aOpName), scriptUrl,
+                             /*aAllowUrlIntern=*/true);
   }
   child->EmitEvent(rec);
 }
@@ -452,6 +723,10 @@ void OnSpiderMonkeyJsDispatch(uint32_t aSiteId, const char* aScriptSha256,
 void OnSpiderMonkeyJsInvocation(uint8_t aKind, uint64_t aInvocationId,
                                 uint64_t aRequestId,
                                 const char* aLabel) noexcept {
+  if ((aKind == 0u || aKind == 1u) && aLabel &&
+      IsBrowserInternalUrl(std::string_view(aLabel))) {
+    return;
+  }
   RefPtr<FoxTraceChild> child = FoxTraceChild::GetSingleton();
   if (!child || aInvocationId == 0) {
     return;
@@ -470,12 +745,20 @@ void OnSpiderMonkeyJsInvocation(uint8_t aKind, uint64_t aInvocationId,
   rec.header.invocation_id = aInvocationId;
   rec.header.request_id = aRequestId;
   if (aLabel && aLabel[0] != '\0') {
-    std::string payload = "{\"script_url\":\"";
-    payload += EscapeJsonString(aLabel, 96u);
-    payload += "\"}";
-    if (payload.size() <= kInlinePayloadSize) {
-      SetInlineUtf8(rec, payload);
+    const std::string_view label(aLabel);
+    constexpr size_t kUrlJsonOverhead = 17u;  // {"script_url":""}
+    constexpr size_t kMaxInlineRaw = 96u;
+    const std::string_view prefix = TruncateUtf8View(label, kMaxInlineRaw);
+    bool escTruncated = false;
+    const std::string esc = EscapeJsonToFit(
+        prefix, kInlinePayloadSize - kUrlJsonOverhead, &escTruncated);
+    if (label.size() > kMaxInlineRaw || escTruncated) {
+      rec.header.artifact_id = child->InternScriptUrlArtifact(label);
     }
+    std::string payload = "{\"script_url\":\"";
+    payload += esc;
+    payload += "\"}";
+    SetInlineUtf8(rec, payload);
   }
   child->EmitEvent(rec);
 }
@@ -844,28 +1127,118 @@ uint64_t FoxTraceChild::SubmitRuntimeSource(ArtifactKind aKind,
 }
 
 uint64_t FoxTraceChild::SubmitCanvasDataUrl(
-    uint64_t aCreatorEventId, uint32_t aWidth, uint32_t aHeight,
-    std::string_view aDataUrl) noexcept {
-  if (!ShouldCaptureCanvasImages() || aDataUrl.empty()) {
-    return 0;
+    uint64_t aArtifactId, uint64_t aCreatorEventId, uint32_t aWidth,
+    uint32_t aHeight, std::string_view aDataBytes, bool aIsPng,
+    std::string_view aScriptUrl) noexcept {
+  if (!ShouldCaptureCanvasImages() || aDataBytes.empty()) {
+    return 0u;
   }
-  const uint64_t artifactId = AllocateArtifactId();
-  char meta[128];
-  const int n = std::snprintf(
-      meta, sizeof(meta),
-      "{\"content_type\":\"image/png\",\"width\":%u,\"height\":%u}", aWidth,
-      aHeight);
-  const std::string_view metaView(
-      meta, n > 0 && static_cast<size_t>(n) < sizeof(meta)
-                ? static_cast<size_t>(n)
-                : 0u);
+  const uint64_t artifactId =
+      aArtifactId != 0u ? aArtifactId : AllocateArtifactId();
+  std::string meta = "{\"content_type\":\"";
+  meta += aIsPng ? "image/png" : "application/octet-stream";
+  meta += "\",\"width\":";
+  meta += std::to_string(aWidth);
+  meta += ",\"height\":";
+  meta += std::to_string(aHeight);
+  if (!aScriptUrl.empty()) {
+    meta += ",\"script_url\":\"";
+    meta += EscapeJsonString(aScriptUrl, kMaxInternedUrlBytes);
+    meta += "\"";
+  }
+  meta += "}";
   if (!SubmitArtifact(ArtifactKind::CanvasDataUrl, artifactId, aCreatorEventId,
-                      0, metaView,
-                      reinterpret_cast<const uint8_t*>(aDataUrl.data()),
-                      aDataUrl.size())) {
-    return 0;
+                      0u, meta,
+                      reinterpret_cast<const uint8_t*>(aDataBytes.data()),
+                      aDataBytes.size())) {
+    return 0u;
   }
   return artifactId;
+}
+
+uint64_t FoxTraceChild::InternScriptUrlArtifact(
+    std::string_view aUrl) noexcept {
+  if (aUrl.empty() || !mActorAlive.load(std::memory_order_acquire) ||
+      !IsAnyCategoryActive()) {
+    return 0u;
+  }
+  const std::string_view clipped = TruncateUtf8View(aUrl, kMaxInternedUrlBytes);
+  if (clipped.empty()) {
+    return 0u;
+  }
+  std::string key(clipped.data(), clipped.size());
+  {
+    std::lock_guard<std::mutex> lock(mInternedUrlMutex);
+    const auto it = mInternedUrlArtifacts.find(key);
+    if (it != mInternedUrlArtifacts.end()) {
+      return it->second;
+    }
+    if (mInternedUrlArtifacts.size() >= kMaxInternedUrlArtifacts) {
+      return 0u;
+    }
+  }
+
+  std::string body = "{\"kind\":\"script_url\",\"url\":\"";
+  body += EscapeJsonString(clipped, kMaxInternedUrlBytes);
+  body += "\"}";
+
+  uint64_t artifactId = 0u;
+  {
+    std::lock_guard<std::mutex> lock(mInternedUrlMutex);
+    const auto it = mInternedUrlArtifacts.find(key);
+    if (it != mInternedUrlArtifacts.end()) {
+      return it->second;
+    }
+    if (mInternedUrlArtifacts.size() >= kMaxInternedUrlArtifacts) {
+      return 0u;
+    }
+    artifactId = AllocateArtifactId();
+    mInternedUrlArtifacts.emplace(key, artifactId);
+  }
+
+  if (!SubmitArtifact(ArtifactKind::Unknown, artifactId, 0u, 0u,
+                      "{\"kind\":\"script_url\"}",
+                      reinterpret_cast<const uint8_t*>(body.data()),
+                      body.size())) {
+    std::lock_guard<std::mutex> lock(mInternedUrlMutex);
+    const auto it = mInternedUrlArtifacts.find(key);
+    if (it != mInternedUrlArtifacts.end() && it->second == artifactId) {
+      mInternedUrlArtifacts.erase(it);
+    }
+    return 0u;
+  }
+  return artifactId;
+}
+
+void FoxTraceChild::EmitCanvasDataUrlCapture(uint32_t aWidth, uint32_t aHeight,
+                                             std::string_view aDataBytes,
+                                             bool aIsPng,
+                                             JSContext* aCx) noexcept {
+  if (!IsCategoryActive(EventCategory::Canvas)) {
+    return;
+  }
+  const bool wantArtifact = ShouldCaptureCanvasImages() && !aDataBytes.empty();
+  if (!wantArtifact && !ShouldRecordSite<EventCategory::Canvas, 1500u>()) {
+    return;
+  }
+
+  const uint64_t artId = wantArtifact ? AllocateArtifactId() : 0u;
+  const std::string scriptUrl = CaptureTopCallerScriptUrl(aCx);
+
+  EventRecord rec{};
+  rec.header.category = static_cast<uint16_t>(EventCategory::Canvas);
+  rec.header.event_type = static_cast<uint16_t>(EventType::ApiCall);
+  rec.header.site_id = 1500u;
+  rec.header.invocation_id = CurrentInvocationId();
+  rec.header.artifact_id = artId;
+  FormatOpAndScriptPayload(*this, rec, "HTMLCanvasElement.toDataURL", scriptUrl,
+                           /*aAllowUrlIntern=*/(artId == 0u));
+  (void)EmitEvent(rec);
+
+  if (artId != 0u) {
+    (void)SubmitCanvasDataUrl(artId, rec.header.sequence_number, aWidth,
+                              aHeight, aDataBytes, aIsPng, scriptUrl);
+  }
 }
 
 void FoxTraceChild::EmitRequestInitiatorStack(
@@ -1224,6 +1597,11 @@ void FoxTraceChild::CheckAndPauseIfNeeded(JSContext* aCx,
 
 mozilla::ipc::IPCResult FoxTraceChild::RecvUpdateSessionPolicy(
     const FoxTracePolicyUpdate& aPolicy) {
+  const uint64_t prevSession = gSessionId.load(std::memory_order_relaxed);
+  if (aPolicy.sessionId() == 0u || aPolicy.sessionId() != prevSession) {
+    std::lock_guard<std::mutex> lock(mInternedUrlMutex);
+    mInternedUrlArtifacts.clear();
+  }
   SessionPolicy policy{};
   policy.session_id = aPolicy.sessionId();
   policy.active_category_mask = aPolicy.activeCategoryMask();
@@ -1640,6 +2018,10 @@ void FoxTraceChild::ActorDestroy(ActorDestroyReason aReason) {
   gDebugSteppingActive.store(false, std::memory_order_release);
   gArmedSiteCount.store(0u, std::memory_order_release);
   {
+    std::lock_guard<std::mutex> lock(mInternedUrlMutex);
+    mInternedUrlArtifacts.clear();
+  }
+  {
     std::lock_guard<std::mutex> lock(gSingletonMutex);
     if (gSingletonRaw == this) {
       gSingletonRaw = nullptr;
@@ -1653,7 +2035,6 @@ void FoxTraceChild::ActorDestroy(ActorDestroyReason aReason) {
 
 void RecordWebIdlSite(JSContext* aCx, EventCategory aCategory, EventType aType,
                       uint32_t aSiteId, const char* aOpName) noexcept {
-  (void)aCx;
   RefPtr<FoxTraceChild> child = FoxTraceChild::GetSingleton();
   if (!child) {
     return;
@@ -1663,8 +2044,10 @@ void RecordWebIdlSite(JSContext* aCx, EventCategory aCategory, EventType aType,
   rec.header.event_type = static_cast<uint16_t>(aType);
   rec.header.site_id = aSiteId;
   rec.header.invocation_id = CurrentInvocationId();
-  if (aOpName) {
-    SetInlineUtf8(rec, std::string_view(aOpName));
+  if (aOpName && aOpName[0] != '\0') {
+    const std::string scriptUrl = CaptureTopCallerScriptUrl(aCx);
+    FormatOpAndScriptPayload(*child, rec, std::string_view(aOpName), scriptUrl,
+                             /*aAllowUrlIntern=*/true);
   }
   child->EmitEvent(rec);
 }

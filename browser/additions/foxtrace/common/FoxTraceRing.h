@@ -29,7 +29,7 @@ namespace mozilla::foxtrace {
 
 inline constexpr uint32_t kRingMagic = 0x46545247u;  // "FTRG"
 inline constexpr uint32_t kRingVersion = 1u;
-inline constexpr uint32_t kRingSlotCount = 4096u;
+inline constexpr uint32_t kRingSlotCount = 32768u;
 inline constexpr uint32_t kRingSlotMask = kRingSlotCount - 1u;
 
 static_assert((kRingSlotCount & kRingSlotMask) == 0,

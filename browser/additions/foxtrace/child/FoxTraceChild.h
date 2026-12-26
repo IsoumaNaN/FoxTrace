@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "mozilla/RefPtr.h"
@@ -52,6 +53,8 @@ class FoxTraceChild final : public PFoxTraceChild {
   static constexpr size_t kMaxDocumentStartScripts = 64u;
   static constexpr size_t kMaxDocumentStartSourceBytes = 2u * 1024u * 1024u;
   static constexpr size_t kMaxBreakpoints = 256u;
+  static constexpr size_t kMaxInternedUrlArtifacts = 4096u;
+  static constexpr size_t kMaxInternedUrlBytes = 4096u;
 
   FoxTraceChild();
 
@@ -91,9 +94,25 @@ class FoxTraceChild final : public PFoxTraceChild {
                                std::string_view aUrl, const uint8_t* aBytes,
                                size_t aLen) noexcept;
 
-  uint64_t SubmitCanvasDataUrl(uint64_t aCreatorEventId, uint32_t aWidth,
-                               uint32_t aHeight,
-                               std::string_view aDataUrl) noexcept;
+  uint64_t SubmitCanvasDataUrl(uint64_t aArtifactId, uint64_t aCreatorEventId,
+                               uint32_t aWidth, uint32_t aHeight,
+                               std::string_view aDataBytes, bool aIsPng = true,
+                               std::string_view aScriptUrl = {}) noexcept;
+
+  // Interns a full script URL (up to kMaxInternedUrlBytes) ONCE per process as
+  // an ArtifactKind::Unknown metadata blob {"kind":"script_url","url":"..."},
+  // caching url -> artifact_id (bounded to kMaxInternedUrlArtifacts) so
+  // subsequent events from the same script reuse artifact_id with zero
+  // duplicate artifacts.
+  uint64_t InternScriptUrlArtifact(std::string_view aUrl) noexcept;
+
+  // Emits the HTMLCanvasElement.toDataURL fingerprint event FIRST (recording
+  // caller script attribution and obtaining its real stamped sequence_number),
+  // then submits the optional Canvas artifact with creator_event_id set to
+  // that exact sequence_number and script_url embedded in metaJson.
+  void EmitCanvasDataUrlCapture(uint32_t aWidth, uint32_t aHeight,
+                                std::string_view aDataBytes, bool aIsPng,
+                                JSContext* aCx = nullptr) noexcept;
 
   void EmitRequestInitiatorStack(uint64_t aRequestId, uint64_t aFrameId,
                                  uint32_t aTabId,
@@ -216,6 +235,10 @@ class FoxTraceChild final : public PFoxTraceChild {
   std::atomic<size_t> mInFlightArtifactBytes{0};
   uint32_t mStreamId = kDefaultContentStreamId;
   uint32_t mProcessId = 0;
+
+  // Bounded per-process script URL -> artifact_id interning cache.
+  std::mutex mInternedUrlMutex;
+  std::unordered_map<std::string, uint64_t> mInternedUrlArtifacts;
 
   // M3 exact-origin document-start scripts (protected by mDocStartMutex).
   std::mutex mDocStartMutex;

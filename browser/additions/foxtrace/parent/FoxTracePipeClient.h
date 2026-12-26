@@ -61,8 +61,8 @@ struct PendingArtifact {
 
 class FoxTracePipeClient final {
  public:
-  static constexpr size_t kMaxPendingEvents = 16384;
-  static constexpr size_t kControlEventReserve = 256;
+  static constexpr size_t kMaxPendingEvents = 65536;
+  static constexpr size_t kControlEventReserve = 1024;
   static constexpr size_t kMaxPendingArtifacts = 2048;
   static constexpr size_t kMaxPendingArtifactBytes = 128u * 1024u * 1024u;
   static constexpr size_t kMaxPendingRecordingChunks = 4096;

@@ -132,7 +132,7 @@ diff --git a/dom/html/HTMLCanvasElement.cpp b/dom/html/HTMLCanvasElement.cpp
  #include "mozilla/MouseEvents.h"
  #include "mozilla/Preferences.h"
  #include "mozilla/PresShell.h"
-@@ -830,6 +831,46 @@
+@@ -830,6 +831,41 @@
      return;
    }
  
@@ -140,7 +140,6 @@ diff --git a/dom/html/HTMLCanvasElement.cpp b/dom/html/HTMLCanvasElement.cpp
 +          mozilla::foxtrace::EventCategory::Canvas))) {
 +    if (RefPtr<mozilla::foxtrace::FoxTraceChild> ft =
 +            mozilla::foxtrace::FoxTraceChild::GetSingleton()) {
-+      uint64_t artId = 0;
 +      if (mozilla::foxtrace::ShouldCaptureCanvasImages()) {
 +        NS_ConvertUTF16toUTF8 utf8Url(dataURL);
 +        nsAutoCString decodedBytes;
@@ -150,28 +149,24 @@ diff --git a/dom/html/HTMLCanvasElement.cpp b/dom/html/HTMLCanvasElement.cpp
 +                Substring(utf8Url, static_cast<uint32_t>(b64Pos + 8)),
 +                decodedBytes)) &&
 +            !decodedBytes.IsEmpty()) {
-+          artId = ft->SubmitCanvasDataUrl(
-+              0, Width(), Height(),
++          const bool isPng =
++              utf8Url.Length() >= 14 &&
++              Substring(utf8Url, 0, 14)
++                  .LowerCaseEqualsLiteral("data:image/png");
++          ft->EmitCanvasDataUrlCapture(
++              Width(), Height(),
 +              std::string_view(decodedBytes.BeginReading(),
-+                               decodedBytes.Length()));
++                               decodedBytes.Length()),
++              isPng, aCx);
 +        } else {
-+          artId = ft->SubmitCanvasDataUrl(
-+              0, Width(), Height(),
-+              std::string_view(utf8Url.BeginReading(), utf8Url.Length()));
++          ft->EmitCanvasDataUrlCapture(
++              Width(), Height(),
++              std::string_view(utf8Url.BeginReading(), utf8Url.Length()), false,
++              aCx);
 +        }
-+      }
-+      if (artId != 0 ||
-+          mozilla::foxtrace::ShouldRecordSite<
-+              mozilla::foxtrace::EventCategory::Canvas, 1500u>()) {
-+        mozilla::foxtrace::EventRecord rec{};
-+        rec.header.category = static_cast<uint16_t>(
-+            mozilla::foxtrace::EventCategory::Canvas);
-+        rec.header.event_type = static_cast<uint16_t>(
-+            mozilla::foxtrace::EventType::ApiCall);
-+        rec.header.site_id = 1500u;
-+        rec.header.artifact_id = artId;
-+        mozilla::foxtrace::SetInlineUtf8(rec, "HTMLCanvasElement.toDataURL");
-+        ft->EmitEvent(rec);
++      } else {
++        ft->EmitCanvasDataUrlCapture(Width(), Height(), std::string_view{},
++                                     false, aCx);
 +      }
 +    }
 +  }
