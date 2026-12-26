@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "foxtrace": {
+      "command": "C:\\path\\to\\FoxTrace\\foxtrace-mcp.exe",
+      "args": [
+        "--sessions-dir",
+        "C:\\path\\to\\FoxTrace\\sessions"
+      ]
+    }
+  }
+}

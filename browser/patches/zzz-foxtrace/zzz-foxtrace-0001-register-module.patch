@@ -1,0 +1,144 @@
+diff --git a/toolkit/toolkit.mozbuild b/toolkit/toolkit.mozbuild
+--- a/toolkit/toolkit.mozbuild
++++ b/toolkit/toolkit.mozbuild
+@@ -69,6 +69,7 @@
+ # Gecko/Core components.
+ 
+ DIRS += [
++    "/foxtrace",
+     "/ipc",
+     "/hal",
+     "/js/loader",
+diff --git a/dom/ipc/PContent.ipdl b/dom/ipc/PContent.ipdl
+--- a/dom/ipc/PContent.ipdl
++++ b/dom/ipc/PContent.ipdl
+@@ -14,6 +14,7 @@
+ include protocol PExtensions;
+ include protocol PExternalHelperApp;
+ include protocol PFOGTransport;
++include protocol PFoxTrace;
+ include protocol PHandlerService;
+ include protocol PHal;
+ include protocol PHeapSnapshotTempFileHelper;
+@@ -536,6 +537,7 @@
+     manages PURLClassifierLocalByName;
+     manages PScriptCache;
+     manages PSessionStorageObserver;
++    manages PFoxTrace;
+ 
+     // Depending on exactly how the new browser is being created, it might be
+     // created from either the child or parent process!
+@@ -681,6 +683,8 @@
+                                 FileDescriptor ccLog);
+ 
+     async PTestShell();
++
++    async PFoxTrace();
+ 
+     async PScriptCache(FileDescOrError cacheFile, bool wantCacheData);
+ 
+diff --git a/dom/ipc/ContentChild.h b/dom/ipc/ContentChild.h
+--- a/dom/ipc/ContentChild.h
++++ b/dom/ipc/ContentChild.h
+@@ -58,6 +58,10 @@
+ class PScriptCacheChild;
+ }
+ 
++namespace foxtrace {
++class PFoxTraceChild;
++}
++
+ namespace widget {
+ enum class ThemeChangeKind : uint8_t;
+ }
+@@ -236,6 +240,12 @@
+ 
+   virtual mozilla::ipc::IPCResult RecvPTestShellConstructor(
+       PTestShellChild*) override;
++
++  already_AddRefed<mozilla::foxtrace::PFoxTraceChild>
++  AllocPFoxTraceChild();
++
++  virtual mozilla::ipc::IPCResult RecvPFoxTraceConstructor(
++      mozilla::foxtrace::PFoxTraceChild* aActor) override;
+ 
+   PScriptCacheChild* AllocPScriptCacheChild(const FileDescOrError& cacheFile,
+                                             const bool& wantCacheData);
+diff --git a/dom/ipc/ContentChild.cpp b/dom/ipc/ContentChild.cpp
+--- a/dom/ipc/ContentChild.cpp
++++ b/dom/ipc/ContentChild.cpp
+@@ -93,6 +93,7 @@
+ #include "mozilla/dom/WorkerDebuggerManager.h"
+ #include "mozilla/dom/ipc/SharedMap.h"
+ #include "mozilla/extensions/ExtensionsChild.h"
++#include "mozilla/foxtrace/FoxTraceChild.h"
+ #include "mozilla/extensions/StreamFilterParent.h"
+ #include "mozilla/gfx/2D.h"
+ #include "mozilla/gfx/Logging.h"
+@@ -2004,6 +2005,18 @@
+   return IPC_OK();
+ }
+ 
++already_AddRefed<mozilla::foxtrace::PFoxTraceChild>
++ContentChild::AllocPFoxTraceChild() {
++  return MakeAndAddRef<mozilla::foxtrace::FoxTraceChild>();
++}
++
++mozilla::ipc::IPCResult ContentChild::RecvPFoxTraceConstructor(
++    mozilla::foxtrace::PFoxTraceChild* aActor) {
++  static_cast<mozilla::foxtrace::FoxTraceChild*>(aActor)
++      ->InitializeOnMainThread();
++  return IPC_OK();
++}
++
+ RefPtr<GenericPromise> ContentChild::UpdateCookieStatus(nsIChannel* aChannel) {
+   RefPtr<CookieServiceChild> csChild = CookieServiceChild::GetSingleton();
+   NS_ASSERTION(csChild, "Couldn't get CookieServiceChild");
+diff --git a/dom/ipc/ContentParent.cpp b/dom/ipc/ContentParent.cpp
+--- a/dom/ipc/ContentParent.cpp
++++ b/dom/ipc/ContentParent.cpp
+@@ -139,6 +139,7 @@
+ #include "mozilla/dom/power/PowerManagerService.h"
+ #include "mozilla/dom/quota/QuotaManagerService.h"
+ #include "mozilla/extensions/ExtensionsParent.h"
++#include "mozilla/foxtrace/FoxTraceParent.h"
+ #include "mozilla/extensions/StreamFilterParent.h"
+ #include "mozilla/gfx/GPUProcessManager.h"
+ #include "mozilla/gfx/gfxVars.h"
+@@ -2936,6 +2937,15 @@
+   mMessageManager->InitWithCallback(this);
+   mMessageManager->SetOsPid(Pid());
+ 
++  {
++    RefPtr<mozilla::foxtrace::FoxTraceParent> foxtraceActor =
++        new mozilla::foxtrace::FoxTraceParent(
++            static_cast<uint32_t>(Pid()));
++    if (SendPFoxTraceConstructor(foxtraceActor)) {
++      foxtraceActor->InitForContentProcess();
++    }
++  }
++
+   // Set the subprocess's priority.  We do this early on because we're likely
+   // /lowering/ the process's CPU and memory priority, which it has inherited
+   // from this process.
+diff --git a/toolkit/xre/nsAppRunner.cpp b/toolkit/xre/nsAppRunner.cpp
+--- a/toolkit/xre/nsAppRunner.cpp
++++ b/toolkit/xre/nsAppRunner.cpp
+@@ -37,6 +37,7 @@
+ #include "mozilla/Try.h"
+ #include "mozilla/intl/LocaleService.h"
+ #include "mozilla/JSONWriter.h"
++#include "mozilla/foxtrace/FoxTraceParent.h"
+ #include "mozilla/gfx/gfxVars.h"
+ #include "mozilla/glean/ToolkitMozappsUpdateSharedMetrics.h"
+ #include "mozilla/glean/ToolkitXreMetrics.h"
+@@ -6040,6 +6041,9 @@
+     // Record platform annotations which need XPCOM initialized.
+     CrashReporter::RecordXPCOMPlatformAnnotations();
+ 
++    mozilla::foxtrace::FoxTraceParentService::Get()
++        .InitializeFromEnvironment();
++
+     // tell the crash reporter to also send the release channel
+     nsCOMPtr<nsIPrefService> prefs =
+         do_GetService("@mozilla.org/preferences-service;1", &rv);

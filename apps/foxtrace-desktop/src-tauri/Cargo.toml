@@ -1,0 +1,46 @@
+[workspace]
+
+[package]
+name = "foxtrace-desktop"
+version = "0.1.0"
+description = "FoxTrace Native Windows Reverse Engineering Workbench"
+edition = "2024"
+license = "MPL-2.0"
+rust-version = "1.85"
+
+[lib]
+name = "foxtrace_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Embed `../dist` and serve via `http://tauri.localhost` by default so standalone
+# `cargo build` / `cargo build --release` executables never depend on Vite `devUrl`.
+# Pass `--no-default-features` when running against the live Vite dev server.
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"

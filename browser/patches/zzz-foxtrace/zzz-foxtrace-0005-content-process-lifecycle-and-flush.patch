@@ -1,0 +1,45 @@
+diff --git a/dom/ipc/ContentChild.cpp b/dom/ipc/ContentChild.cpp
+--- a/dom/ipc/ContentChild.cpp
++++ b/dom/ipc/ContentChild.cpp
+@@ -2220,6 +2220,10 @@
+ }
+ 
+ void ContentChild::ActorDestroy(ActorDestroyReason why) {
++  if (RefPtr<mozilla::foxtrace::FoxTraceChild> ft =
++          mozilla::foxtrace::FoxTraceChild::GetSingleton()) {
++    ft->FlushAndEndStream();
++  }
+ #if defined(XP_LINUX) && defined(MOZ_SANDBOX)
+   DestroySandboxProfiler();
+ #endif
+@@ -3113,6 +3117,10 @@
+ 
+ mozilla::ipc::IPCResult ContentChild::RecvShutdown() {
+   ProcessChild::AppendToIPCShutdownStateAnnotation("RecvShutdown entry"_ns);
++  if (RefPtr<mozilla::foxtrace::FoxTraceChild> ft =
++          mozilla::foxtrace::FoxTraceChild::GetSingleton()) {
++    ft->FlushAndEndStream();
++  }
+ 
+   // Signal the ongoing shutdown to AppShutdown, this
+   // will make abort nested SpinEventLoopUntilOrQuit loops
+diff --git a/toolkit/components/startup/nsAppStartup.cpp b/toolkit/components/startup/nsAppStartup.cpp
+--- a/toolkit/components/startup/nsAppStartup.cpp
++++ b/toolkit/components/startup/nsAppStartup.cpp
+@@ -37,6 +37,7 @@
+ #include "nsAppShellCID.h"
+ #include "nsXPCOMCIDInternal.h"
+ #include "mozilla/Services.h"
++#include "mozilla/foxtrace/FoxTraceParent.h"
+ #include "jsapi.h"
+ #include "js/Date.h"
+ #include "js/PropertyAndElement.h"  // JS_DefineProperty
+@@ -495,6 +496,8 @@
+   if (ferocity == eForceQuit) {
+     // do it!
+     mozilla::AppShutdown::OnShutdownConfirmed();
++    mozilla::foxtrace::FoxTraceParentService::Get()
++        .ShutdownAndFlushAll(3000);
+ 
+     // No chance of the shutdown being cancelled from here on; tell people
+     // we're shutting down for sure while all services are still available.

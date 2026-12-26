@@ -1,0 +1,383 @@
+diff --git a/js/src/frontend/BytecodeCompiler.cpp b/js/src/frontend/BytecodeCompiler.cpp
+--- a/js/src/frontend/BytecodeCompiler.cpp
++++ b/js/src/frontend/BytecodeCompiler.cpp
+@@ -26,6 +26,7 @@
+ #include <type_traits>
+ 
+ #include "foxtrace/FoxTracePolicy.h"
++#include "foxtrace/FoxTraceSha256.h"
+ #include "js/Vector.h"
+ #include "js/EnvironmentChain.h"   // JS::SupportUnscopables
+ #include "js/ErrorReport.h"        // JS_ReportErrorASCII
+@@ -72,18 +73,38 @@
+ template <typename Unit>
+ void FoxTraceCaptureCompiledSource(const char* aOriginKind,
+                                    const JS::ReadOnlyCompileOptions& aOptions,
+-                                   const JS::SourceText<Unit>& aSrcBuf) {
+-  if (!FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
+-          mozilla::foxtrace::EventCategory::Runtime))) {
++                                   const JS::SourceText<Unit>& aSrcBuf,
++                                   char aOutSha256[65] = nullptr) {
++  if (aOutSha256) {
++    aOutSha256[0] = '\0';
++  }
++  if (aOptions.selfHostingMode) {
++    return;
++  }
++  const bool ftNeedHash = aOutSha256 &&
++      (mozilla::foxtrace::IsWasmDispatchEnabled() ||
++       mozilla::foxtrace::HasArmedSites() ||
++       mozilla::foxtrace::IsPausingDebuggerEnabled());
++  const bool ftCap = FOXTRACE_UNLIKELY(
++      mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Runtime));
++  if (!ftCap && !ftNeedHash) {
+     return;
+   }
+   const uint32_t len = aSrcBuf.length();
+   const char* url =
+       aOptions.filename() ? aOptions.filename().c_str() : "<inline>";
+   if constexpr (std::is_same_v<Unit, mozilla::Utf8Unit>) {
+-    mozilla::foxtrace::NotifyJsScriptCompiled(
+-        aOriginKind, url, reinterpret_cast<const uint8_t*>(aSrcBuf.get()),
+-        static_cast<size_t>(len));
++    const auto* rawBytes =
++        reinterpret_cast<const uint8_t*>(aSrcBuf.get());
++    if (ftNeedHash) {
++      mozilla::foxtrace::ComputeSha256Hex(
++          rawBytes, static_cast<size_t>(len), aOutSha256);
++    }
++    if (ftCap) {
++      mozilla::foxtrace::NotifyJsScriptCompiled(
++          aOriginKind, url, rawBytes, static_cast<size_t>(len));
++    }
+   } else {
+     // Bounded fallible UTF-16 -> UTF-8 transcoding (cap 8 MiB, OOM-safe).
+     constexpr size_t kMaxUtf8Bytes = 8u * 1024u * 1024u;
+@@ -128,8 +149,14 @@
+         }
+       }
+     }
+-    mozilla::foxtrace::NotifyJsScriptCompiled(aOriginKind, url, utf8.begin(),
+-                                              utf8.length());
++    if (ftNeedHash) {
++      mozilla::foxtrace::ComputeSha256Hex(
++          utf8.begin(), utf8.length(), aOutSha256);
++    }
++    if (ftCap) {
++      mozilla::foxtrace::NotifyJsScriptCompiled(
++          aOriginKind, url, utf8.begin(), utf8.length());
++    }
+   }
+ }
+ 
+@@ -448,6 +475,8 @@
+ 
+   NoScopeBindingCache scopeCache;
+   Rooted<CompilationInput> input(cx, CompilationInput(options));
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("script", options, srcBuf, ftSha);
+   RefPtr<InitialStencilAndDelazifications> stencils;
+   if (!CompileGlobalScriptToStencilAndMaybeInstantiate(
+           cx, &fc, cx->tempLifoAlloc(), input.get(), &scopeCache, srcBuf,
+@@ -455,6 +484,11 @@
+           getter_AddRefs(stencils), NoGCOutput)) {
+     return nullptr;
+   }
++  if (ftSha[0] != '\0' && stencils &&
++      stencils->getInitial()->source) {
++    mozilla::foxtrace::RegisterScriptSourceHash(
++        stencils->getInitial()->source->id(), ftSha);
++  }
+   return stencils.forget();
+ }
+ 
+@@ -480,6 +514,8 @@
+   NoScopeBindingCache scopeCache;
+   js::LifoAlloc tempLifoAlloc(JSContext::TEMP_LIFO_ALLOC_PRIMARY_CHUNK_SIZE,
+                               js::BackgroundMallocArena);
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("script", options, srcBuf, ftSha);
+   CompilationInput compilationInput(options);
+   RefPtr<InitialStencilAndDelazifications> stencils;
+   if (!CompileGlobalScriptToStencilAndMaybeInstantiate(
+@@ -489,6 +525,11 @@
+     JS_HAZ_VALUE_IS_GC_SAFE(compilationInput);
+     return nullptr;
+   }
++  if (ftSha[0] != '\0' && stencils &&
++      stencils->getInitial()->source) {
++    mozilla::foxtrace::RegisterScriptSourceHash(
++        stencils->getInitial()->source->id(), ftSha);
++  }
+   // CompilationInput initialized with CompileGlobalScriptToStencil only
+   // references information from the JS::Stencil context and the
+   // ref-counted ScriptSource, which are both GC-free.
+@@ -572,7 +613,8 @@
+     JSContext* cx, FrontendContext* fc,
+     const JS::ReadOnlyCompileOptions& options, JS::SourceText<Unit>& srcBuf,
+     ScopeKind scopeKind, ExtraBindingInfoVector* maybeExtraBindings) {
+-  FoxTraceCaptureCompiledSource("script", options, srcBuf);
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("script", options, srcBuf, ftSha);
+   Rooted<CompilationInput> input(cx, CompilationInput(options));
+   Rooted<CompilationGCOutput> gcOutput(cx);
+   NoScopeBindingCache scopeCache;
+@@ -581,6 +623,10 @@
+           scopeKind, maybeExtraBindings, NoInitialStencilOut, NoStencilsOut,
+           gcOutput.address())) {
+     return nullptr;
++  }
++  if (ftSha[0] != '\0' && gcOutput.get().script) {
++    mozilla::foxtrace::RegisterScriptSourceHash(
++        gcOutput.get().script->scriptSource()->id(), ftSha);
+   }
+   return gcOutput.get().script;
+ }
+@@ -755,7 +801,8 @@
+     JSContext* cx, const JS::ReadOnlyCompileOptions& options,
+     SourceText<Unit>& srcBuf, JS::Handle<js::Scope*> enclosingScope,
+     JS::Handle<JSObject*> enclosingEnv) {
+-  FoxTraceCaptureCompiledSource("eval", options, srcBuf);
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("eval", options, srcBuf, ftSha);
+   JS::Rooted<JSScript*> script(cx);
+   {
+     AutoReportFrontendContext fc(cx);
+@@ -795,6 +842,10 @@
+ 
+     assertException.reset();
+     script = gcOutput.get().script;
++  }
++  if (ftSha[0] != '\0' && script) {
++    mozilla::foxtrace::RegisterScriptSourceHash(
++        script->scriptSource()->id(), ftSha);
+   }
+   return script;
+ }
+@@ -1293,10 +1344,16 @@
+ 
+   NoScopeBindingCache scopeCache;
+   Rooted<CompilationInput> input(cx, CompilationInput(options));
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("module", optionsInput, srcBuf, ftSha);
+   RefPtr<CompilationStencil> stencil = ParseModuleToStencilImpl(
+       cx, &fc, cx->tempLifoAlloc(), input.get(), &scopeCache, srcBuf);
+   if (!stencil) {
+     return nullptr;
++  }
++  if (ftSha[0] != '\0' && stencil->source) {
++    mozilla::foxtrace::RegisterScriptSourceHash(
++        stencil->source->id(), ftSha);
+   }
+   return CreateInitialStencilAndDelazifications(&fc, stencil.get());
+ }
+@@ -1325,11 +1382,17 @@
+   NoScopeBindingCache scopeCache;
+   js::LifoAlloc tempLifoAlloc(JSContext::TEMP_LIFO_ALLOC_PRIMARY_CHUNK_SIZE,
+                               js::BackgroundMallocArena);
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("module", optionsInput, srcBuf, ftSha);
+   RefPtr<CompilationStencil> stencil = ParseModuleToStencilImpl(
+       nullptr, fc, tempLifoAlloc, compilationInput, &scopeCache, srcBuf);
+   if (!stencil) {
+     JS_HAZ_VALUE_IS_GC_SAFE(compilationInput);
+     return nullptr;
++  }
++  if (ftSha[0] != '\0' && stencil->source) {
++    mozilla::foxtrace::RegisterScriptSourceHash(
++        stencil->source->id(), ftSha);
+   }
+   // CompilationInput initialized with ParseModuleToStencil only
+   // references information from the JS::Stencil context and the
+@@ -1362,7 +1425,8 @@
+     const JS::ReadOnlyCompileOptions& optionsInput, SourceText<Unit>& srcBuf) {
+   AutoAssertReportedException assertException(cx, fc);
+ 
+-  FoxTraceCaptureCompiledSource("module", optionsInput, srcBuf);
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("module", optionsInput, srcBuf, ftSha);
+   CompileOptions options(cx, optionsInput);
+   options.setModule();
+ 
+@@ -1378,6 +1442,15 @@
+   }
+ 
+   assertException.reset();
++  JSScript* ftModScript = gcOutput.get().script
++      ? gcOutput.get().script
++      : (gcOutput.get().module
++             ? gcOutput.get().module->script()
++             : nullptr);
++  if (ftSha[0] != '\0' && ftModScript) {
++    mozilla::foxtrace::RegisterScriptSourceHash(
++        ftModScript->scriptSource()->id(), ftSha);
++  }
+   return gcOutput.get().module;
+ }
+ 
+@@ -1745,7 +1818,8 @@
+     JS::SourceText<char16_t>& srcBuf, const Maybe<uint32_t>& parameterListEnd,
+     FunctionSyntaxKind syntaxKind, GeneratorKind generatorKind,
+     FunctionAsyncKind asyncKind, JS::Handle<Scope*> enclosingScope = nullptr) {
+-  FoxTraceCaptureCompiledSource("function_ctor", options, srcBuf);
++  char ftSha[65] = {};
++  FoxTraceCaptureCompiledSource("function_ctor", options, srcBuf, ftSha);
+   JS::Rooted<JSFunction*> fun(cx);
+   {
+     AutoReportFrontendContext fc(cx);
+@@ -1807,6 +1881,10 @@
+ 
+       const JS::InstantiateOptions instantiateOptions(options);
+       Rooted<JSScript*> script(cx, gcOutput.get().script);
++      if (ftSha[0] != '\0' && script) {
++        mozilla::foxtrace::RegisterScriptSourceHash(
++            script->scriptSource()->id(), ftSha);
++      }
+       FireOnNewScript(cx, instantiateOptions, script);
+     }
+ 
+diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
+--- a/js/src/vm/Interpreter.cpp
++++ b/js/src/vm/Interpreter.cpp
+@@ -470,6 +470,16 @@
+   //  Also start a timer if measureExecutionTimeEnabled() is true.
+   bool isExecuting = cx->isExecutingRef();
+   bool timerEnabled = cx->measuringExecutionTimeEnabled();
++  uint64_t ftPrevInv = 0;
++  uint64_t ftOwnedInv = 0;
++  if (!isExecuting &&
++      FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled()) &&
++      mozilla::foxtrace::CurrentInvocationId() == 0) {
++    ftOwnedInv = mozilla::foxtrace::AllocateInvocationId();
++    ftPrevInv = mozilla::foxtrace::SetCurrentInvocationId(ftOwnedInv);
++    mozilla::foxtrace::NotifyJsInvocation(
++        0u, ftOwnedInv, 0u, state.script()->filename());
++  }
+ 
+   mozilla::TimeStamp startTime;
+   if (!isExecuting) {
+@@ -479,6 +489,11 @@
+     }
+   }
+   auto onScopeExit = mozilla::MakeScopeExit([&]() {
++    if (ftOwnedInv != 0) {
++      mozilla::foxtrace::NotifyJsInvocation(
++          1u, ftOwnedInv, 0u, state.script()->filename());
++      mozilla::foxtrace::SetCurrentInvocationId(ftPrevInv);
++    }
+     if (!isExecuting) {
+       cx->setIsExecuting(false);
+       if (timerEnabled) {
+@@ -488,7 +503,18 @@
+     }
+   });
+ 
+-  jit::EnterJitStatus status = jit::MaybeEnterJit(cx, state);
++  bool ftForceInterp = false;
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedSites())) {
++    char ftSha[65] = {};
++    if (mozilla::foxtrace::LookupScriptSourceHash(
++            state.script()->scriptSource()->id(), ftSha) &&
++        mozilla::foxtrace::ScriptHasActiveProbe(ftSha)) {
++      ftForceInterp = true;
++    }
++  }
++  jit::EnterJitStatus status =
++      ftForceInterp ? jit::EnterJitStatus::NotEntered
++                    : jit::MaybeEnterJit(cx, state);
+   switch (status) {
+     case jit::EnterJitStatus::Error:
+       return false;
+@@ -2038,7 +2064,12 @@
+       COUNT_COVERAGE();
+ 
+       // Attempt on-stack replacement into the Baseline Interpreter.
+-      if (jit::IsBaselineInterpreterEnabled()) {
++      if (jit::IsBaselineInterpreterEnabled() &&
++          !FOXTRACE_UNLIKELY(
++              mozilla::foxtrace::HasArmedSites() ||
++              mozilla::foxtrace::HasActiveBreakpoints() ||
++              mozilla::foxtrace::ActiveRecordingMode() ==
++                  mozilla::foxtrace::RecordingMode::Complete)) {
+         script->incWarmUpCounter();
+ 
+         jit::MethodStatus status =
+@@ -3541,6 +3572,20 @@
+         }
+       }
+ 
++      if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedSites())) {
++        char ftSha[65] = {};
++        uint32_t ftSiteId = 0;
++        const uint32_t ftPcOff =
++            static_cast<uint32_t>(script->pcToOffset(REGS.pc));
++        if (mozilla::foxtrace::LookupScriptSourceHash(
++                script->scriptSource()->id(), ftSha) &&
++            mozilla::foxtrace::MatchArmedSite(
++                mozilla::foxtrace::ArmedSiteKind::JsDispatch,
++                ftSha, ftPcOff, &ftSiteId)) {
++          mozilla::foxtrace::NotifyJsDispatch(
++              ftSiteId, ftSha, script->filename(), ftPcOff, i);
++        }
++      }
+       pc2 += JUMP_OFFSET_LEN;
+       int32_t low = GET_JUMP_OFFSET(pc2);
+       pc2 += JUMP_OFFSET_LEN;
+diff --git a/js/src/builtin/Promise.cpp b/js/src/builtin/Promise.cpp
+--- a/js/src/builtin/Promise.cpp
++++ b/js/src/builtin/Promise.cpp
+@@ -18,6 +18,7 @@
+ #include "js/Prefs.h"                 // JS::Prefs
+ #include "js/PropertySpec.h"
+ #include "js/Stack.h"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "js/Wrapper.h"
+ #include "vm/ArrayObject.h"
+ #include "vm/AsyncFunction.h"
+@@ -1750,6 +1751,15 @@
+     JS::PromiseState targetState) {
+   MOZ_ASSERT(targetState == JS::PromiseState::Fulfilled ||
+              targetState == JS::PromiseState::Rejected);
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled())) {
++    const uint64_t ftInv = mozilla::foxtrace::CurrentInvocationId();
++    if (ftInv != 0 && reactionObj) {
++      JSObject* unwrapped =
++          IsProxy(reactionObj) ? UncheckedUnwrap(reactionObj)
++                               : reactionObj.get();
++      mozilla::foxtrace::BindPromiseInvocation(unwrapped, ftInv);
++    }
++  }
+   if (CanUseSameRealmEnqueue(cx, reactionObj, targetState)) {
+     return EnqueuePromiseReactionJobSameRealm(cx, reactionObj, handlerArg,
+                                               targetState);
+@@ -2617,6 +2627,14 @@
+   // Optimized/special cases.
+   RootedField<PromiseReactionRecord*, 1> reaction(
+       roots, &reactionObj.get()->as<PromiseReactionRecord>());
++  mozilla::Maybe<mozilla::foxtrace::ScopedInvocationId> ftInvScope;
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled())) {
++    const uint64_t ftInv =
++        mozilla::foxtrace::ConsumePromiseInvocation(reaction.get());
++    if (ftInv != 0) {
++      ftInvScope.emplace(ftInv);
++    }
++  }
+   if (reaction->isDefaultResolvingHandler()) {
+     return DefaultResolvingPromiseReactionJob(cx, reaction);
+   }
+diff --git a/js/src/wasm/WasmInstance.cpp b/js/src/wasm/WasmInstance.cpp
+--- a/js/src/wasm/WasmInstance.cpp
++++ b/js/src/wasm/WasmInstance.cpp
+@@ -4237,6 +4237,11 @@
+   // Ensure pending exception is cleared before and after (below) call.
+   MOZ_ASSERT(pendingException_.isNull());
+ 
++  mozilla::Maybe<mozilla::foxtrace::ScopedInvocationId> ftWasmInv;
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled()) &&
++      mozilla::foxtrace::CurrentInvocationId() == 0) {
++    ftWasmInv.emplace(mozilla::foxtrace::AllocateInvocationId());
++  }
+   {
+     JitActivation activation(cx);
+ 

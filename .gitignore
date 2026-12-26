@@ -1,0 +1,43 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+
+# Browser upstream worktree, downloads, extracted sources & build outputs
+/browser/worktree/
+/browser/downloads/
+/browser/cache/
+/browser/dist/
+/dist/
+/build/
+/sessions/
+
+# Node / Tauri UI
+**/node_modules/
+**/dist/
+apps/foxtrace-desktop/src-tauri/target/
+
+# Python & test artifacts
+**/__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+/examples/downloads/
+
+# Capture & runtime outputs
+*.ftrec
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.profdata
+*.log
+
+# Secrets / local env
+.env
+.env.*
+
+# OS / Editor / Patch leftovers
+.DS_Store
+Thumbs.db
+*.swp
+*.rej
+*.orig

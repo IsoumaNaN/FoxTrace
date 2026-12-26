@@ -1,0 +1,1330 @@
+//! Localhost-only FoxTrace Analysis Backend, Windows JobObject Session Supervisor,
+//! Read-Only Evidence Store Query Engine, Wasm Inspector/Sandbox, and Workbench API.
+
+pub mod api;
+pub mod backend_detect;
+pub mod console;
+pub mod debugger;
+pub mod error;
+pub mod fingerprints;
+pub mod flow;
+pub mod recording;
+pub mod security;
+pub mod sources;
+pub mod store;
+pub mod supervisor;
+pub mod tools;
+pub mod traffic;
+pub mod vm;
+pub mod wasm;
+pub mod workbench;
+
+pub use api::{AppState, build_router};
+pub use error::ApiError;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use foxtrace_proto::artifact::{ArtifactKind, ArtifactManifestEntry};
+    use foxtrace_proto::event::{EventCategory, EventFlags, EventType, StoredEvent};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    use crate::api::{AppState, build_router};
+    use crate::backend_detect::load_rules;
+    use crate::security::{
+        is_allowed_loopback_origin, validate_loopback_host, validate_session_id, validate_sha256,
+    };
+    use crate::sources::is_browser_internal_source_url;
+    use crate::supervisor::{
+        BROWSER_GRACEFUL_SHUTDOWN_MS, SessionSupervisor, SupervisorConfig, build_browser_launch_args,
+        discover_browser_exe_from_roots, split_camou_config_chunks,
+    };
+    use crate::traffic::{decompress_bounded, is_sensitive_header, is_sensitive_key};
+    use crate::vm::{VmQuery, query_vm};
+    use crate::wasm::{WasmRunRequest, WasmTypedVal, run_wasm_bytes};
+
+    fn write_blob(session_dir: &Path, bytes: &[u8]) -> String {
+        let digest = hex::encode(Sha256::digest(bytes));
+        let dir = session_dir.join("blobs").join(&digest[..2]);
+        fs::create_dir_all(&dir).expect("create blob prefix dir");
+        fs::write(dir.join(format!("{digest}.bin")), bytes).expect("write blob");
+        digest
+    }
+
+    fn base_event(seq: u64, cat: EventCategory, ty: EventType, payload: Option<&str>) -> StoredEvent {
+        StoredEvent {
+            schema: "foxtrace.event.v1".to_owned(),
+            session_id: 42,
+            process_id: 1001,
+            thread_id: 1,
+            stream_id: 1,
+            sequence_number: seq,
+            monotonic_time_ns: seq * 1_000_000,
+            category: cat,
+            event_type: ty,
+            tab_id: 1,
+            navigation_id: 1,
+            frame_id: 1,
+            request_id: 0,
+            artifact_id: 0,
+            parent_event_id: 0,
+            invocation_id: 0,
+            encoded_data_length: 0,
+            decoded_body_length: 0,
+            status_code: 0,
+            error_code: 0,
+            resource_type: 0,
+            flags: EventFlags::NONE,
+            site_id: 0,
+            payload_utf8: payload.map(str::to_owned),
+            payload_hex: None,
+        }
+    }
+
+    struct SyntheticFixture {
+        _tmp: TempDir,
+        state: Arc<AppState>,
+        session_id: String,
+        js_sha: String,
+        wasm_sha: String,
+        png_sha: String,
+    }
+
+    fn build_synthetic_fixture() -> SyntheticFixture {
+        let tmp = TempDir::new().expect("tempdir");
+        let sessions_dir = tmp.path().join("sessions");
+        let session_id = "s_test_001".to_owned();
+        let session_dir = sessions_dir.join(&session_id);
+        fs::create_dir_all(&session_dir).expect("create session dir");
+
+        // 1. session.json
+        fs::write(
+            session_dir.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "id": session_id,
+                "session_id_num": 42,
+                "name": "synthetic-re",
+                "started_at_unix_ms": 1766728000000u64,
+                "stopped_at_unix_ms": 1766728010000u64,
+                "metadata_only": false,
+                "quiet_mode": true,
+                "capture_canvas_images": true,
+                "category_mask": 8190
+            }))
+            .expect("serialize session.json"),
+        )
+        .expect("write session.json");
+
+        // 2. Blobs: gzipped JSON response body, obfuscated JS, Wasm module, PNG canvas artifact
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(br#"{"ok":true,"token":"super-secret-jwt","user":"alice"}"#)
+            .expect("gzip write");
+        let gz_bytes = gz.finish().expect("gzip finish");
+        let resp_sha = write_blob(&session_dir, &gz_bytes);
+
+        let js_src = br#"
+const _0xa = ["userAgent", "https://api.example.test/v1/42", "POST"];
+function _0xd(i) { return _0xa[i - 10]; }
+function fetchToken() {
+    const u = _0xd(11);
+    const ua = navigator[_0xd(10)];
+    return fetch(u, { method: _0xd(12), body: ua + ("_" + (1 + 2)) });
+}
+"#;
+        let js_sha = write_blob(&session_dir, js_src);
+
+        let wasm_bytes = wat::parse_str(
+            r#"(module
+                (func (export "add_mul") (param i32 i32) (result i32)
+                    local.get 0
+                    local.get 1
+                    i32.add
+                    i32.const 2
+                    i32.mul)
+                (func (export "spin")
+                    (loop $l
+                        br $l))
+            )"#,
+        )
+        .expect("compile wat");
+        let wasm_sha = write_blob(&session_dir, &wasm_bytes);
+
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00];
+        let png_sha = write_blob(&session_dir, &png_bytes);
+
+        // 3. manifest.jsonl
+        let manifest_entries = vec![
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 42,
+                artifact_id: 100,
+                creator_event_id: 4,
+                request_id: 7,
+                kind: ArtifactKind::HttpResponseBody,
+                sha256: resp_sha.clone(),
+                byte_length: gz_bytes.len() as u64,
+                blob_rel_path: format!("blobs/{}/{resp_sha}.bin", &resp_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "content_encoding": "gzip" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 42,
+                artifact_id: 101,
+                creator_event_id: 6,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: js_sha.clone(),
+                byte_length: js_src.len() as u64,
+                blob_rel_path: format!("blobs/{}/{js_sha}.bin", &js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "https://example.test/app.js", "origin_kind": "network" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 42,
+                artifact_id: 102,
+                creator_event_id: 7,
+                request_id: 0,
+                kind: ArtifactKind::Wasm,
+                sha256: wasm_sha.clone(),
+                byte_length: wasm_bytes.len() as u64,
+                blob_rel_path: format!("blobs/{}/{wasm_sha}.bin", &wasm_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "https://example.test/hash.wasm", "origin_kind": "wasm" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 42,
+                artifact_id: 103,
+                creator_event_id: 8,
+                request_id: 0,
+                kind: ArtifactKind::CanvasDataUrl,
+                sha256: png_sha.clone(),
+                byte_length: png_bytes.len() as u64,
+                blob_rel_path: format!("blobs/{}/{png_sha}.bin", &png_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "width": 300, "height": 150 })),
+            },
+        ];
+        let mut manifest_buf = String::new();
+        for entry in manifest_entries {
+            manifest_buf.push_str(&serde_json::to_string(&entry).expect("manifest json"));
+            manifest_buf.push('\n');
+        }
+        fs::write(session_dir.join("manifest.jsonl"), manifest_buf).expect("write manifest");
+
+        // 4. events.jsonl
+        let mut ev1 = base_event(
+            1,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(r#"{"method":"POST","url":"https://api.example.test/v1/42?token=secret123&page=1"}"#),
+        );
+        ev1.request_id = 7;
+
+        let mut ev2 = base_event(
+            2,
+            EventCategory::Network,
+            EventType::RequestHeaders,
+            Some(r#"{"Authorization":"Bearer topsecret","Cookie":"__cf_bm=abc123; sid=xyz"}"#),
+        );
+        ev2.request_id = 7;
+
+        let mut ev3 = base_event(
+            3,
+            EventCategory::Network,
+            EventType::ResponseHeaders,
+            Some(r#"{"Content-Type":"application/json","Content-Encoding":"gzip","cf-ray":"8a1b2c-SJC","server":"cloudflare"}"#),
+        );
+        ev3.request_id = 7;
+        ev3.status_code = 200;
+
+        let mut ev4 = base_event(4, EventCategory::Network, EventType::ResponseBody, None);
+        ev4.request_id = 7;
+        ev4.artifact_id = 100;
+        ev4.encoded_data_length = gz_bytes.len() as i64;
+        ev4.decoded_body_length = 56;
+
+        let mut ev5 = base_event(
+            5,
+            EventCategory::Network,
+            EventType::RequestInitiatorStack,
+            Some(r#"[{"function_name":"fetchToken","url":"https://example.test/app.js","line":4,"column":5}]"#),
+        );
+        ev5.request_id = 7;
+
+        let mut ev6 = base_event(
+            6,
+            EventCategory::Runtime,
+            EventType::ScriptCompiled,
+            Some(r#"{"url":"https://example.test/app.js"}"#),
+        );
+        ev6.artifact_id = 101;
+
+        let mut ev7 = base_event(
+            7,
+            EventCategory::Canvas,
+            EventType::ApiCall,
+            Some(r#"{"op":"HTMLCanvasElement.toDataURL","script":"https://example.test/app.js"}"#),
+        );
+        ev7.site_id = 10;
+        ev7.artifact_id = 103;
+
+        let mut ev8 = base_event(
+            8,
+            EventCategory::Network,
+            EventType::RequestCompleted,
+            None,
+        );
+        ev8.request_id = 7;
+        ev8.status_code = 200;
+
+        let ev9 = base_event(
+            9,
+            EventCategory::Runtime,
+            EventType::CaptureStreamEnd,
+            Some(r#"{"first_seq":1,"last_seq":8,"dropped_count":0,"refused_count":0}"#),
+        );
+
+        let mut events_buf = String::new();
+        for ev in [ev1, ev2, ev3, ev4, ev5, ev6, ev7, ev8, ev9] {
+            events_buf.push_str(&serde_json::to_string(&ev).expect("ev json"));
+            events_buf.push('\n');
+        }
+        fs::write(session_dir.join("events.jsonl"), events_buf).expect("write events.jsonl");
+
+        // 5. broker_stop.json
+        fs::write(
+            session_dir.join("broker_stop.json"),
+            serde_json::to_vec_pretty(&json!({
+                "schema": "foxtrace.broker_stop.v1",
+                "session_id": 42,
+                "clean_shutdown": true,
+                "drained_clients": 1,
+                "timed_out_clients": 0,
+                "total_accepted_events": 9,
+                "total_gaps": 0,
+                "total_missing_events": 0,
+                "total_refusals": 0,
+                "total_auth_failures": 0,
+                "stream_ends_recorded": 1,
+                "streams_without_end": 0,
+                "total_reported_drops": 0,
+                "stopped_monotonic_ns": 9_000_000
+            }))
+            .expect("broker_stop json"),
+        )
+        .expect("write broker_stop.json");
+
+        let state = Arc::new(AppState {
+            bearer_token: "test-secret-token-1234567890".to_owned(),
+            sessions_dir: sessions_dir.clone(),
+            deob_exe: None,
+            backend_rules: load_rules(None).expect("load builtin rules"),
+            supervisor: SessionSupervisor::new(SupervisorConfig {
+                sessions_dir,
+                bin_dir: tmp.path().to_path_buf(),
+                browser_exe: tmp.path().join("foxtrace.exe"),
+            }),
+        });
+
+        SyntheticFixture {
+            _tmp: tmp,
+            state,
+            session_id,
+            js_sha,
+            wasm_sha,
+            png_sha,
+        }
+    }
+
+    async fn send_json(
+        app: &axum::Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(tok) = token {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        let req = match body {
+            Some(v) => builder
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&v).expect("body json")))
+                .expect("build req"),
+            None => builder.body(Body::empty()).expect("build req"),
+        };
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("read body");
+        let val = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+        (status, val)
+    }
+
+    #[test]
+    fn validates_security_boundaries_and_camou_chunking() {
+        assert!(validate_loopback_host("127.0.0.1").is_ok());
+        assert!(validate_loopback_host("::1").is_ok());
+        assert!(validate_loopback_host("0.0.0.0").is_err());
+        assert!(validate_loopback_host("192.168.1.10").is_err());
+
+        assert!(is_allowed_loopback_origin("http://127.0.0.1:5173"));
+        assert!(is_allowed_loopback_origin("http://localhost:1420"));
+        assert!(is_allowed_loopback_origin("tauri://localhost"));
+        assert!(!is_allowed_loopback_origin("http://localhost.evil.test"));
+        assert!(!is_allowed_loopback_origin("https://example.com"));
+
+        assert!(validate_session_id("s_1234_abcd").is_ok());
+        assert!(validate_session_id("../escape").is_err());
+        assert!(validate_session_id("a\\b").is_err());
+
+        assert!(validate_sha256(&"a".repeat(64)).is_ok());
+        assert!(validate_sha256("not-a-hash").is_err());
+
+        let chunks = split_camou_config_chunks(&"a".repeat(5000), 2047);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].len(), 2047);
+        assert_eq!(chunks[1].len(), 2047);
+        assert_eq!(chunks[2].len(), 906);
+    }
+
+    #[test]
+    fn discovers_foxtrace_first_then_camoucat_in_objdir() {
+        let tmp = TempDir::new().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+        let bin_dir = root.join("target").join("release");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
+
+        // 1. Falls back to camoucat.exe in obj-foxtrace-dev/dist/bin
+        let dev_bin = root
+            .join("browser")
+            .join("worktree")
+            .join("firefox-159.0")
+            .join("obj-foxtrace-dev")
+            .join("dist")
+            .join("bin");
+        fs::create_dir_all(&dev_bin).expect("mkdir dev_bin");
+        let dev_camoucat = dev_bin.join("camoucat.exe");
+        fs::write(&dev_camoucat, b"MZ").expect("write camoucat");
+
+        let found = discover_browser_exe_from_roots(&bin_dir, std::slice::from_ref(&root));
+        assert_eq!(found, dev_camoucat);
+
+        // 2. foxtrace.exe in the same directory takes precedence over camoucat.exe
+        let dev_foxtrace = dev_bin.join("foxtrace.exe");
+        fs::write(&dev_foxtrace, b"MZ").expect("write foxtrace");
+        let found = discover_browser_exe_from_roots(&bin_dir, std::slice::from_ref(&root));
+        assert_eq!(found, dev_foxtrace);
+
+        // 3. Packaged dist/foxtrace-win64/camoucat.exe beats dev objdir
+        let dist_dir = root.join("dist").join("foxtrace-win64");
+        fs::create_dir_all(&dist_dir).expect("mkdir dist");
+        let dist_camoucat = dist_dir.join("camoucat.exe");
+        fs::write(&dist_camoucat, b"MZ").expect("write dist camoucat");
+        let found = discover_browser_exe_from_roots(&bin_dir, std::slice::from_ref(&root));
+        assert_eq!(found, dist_camoucat);
+
+        // 4. Side-by-side foxtrace.exe in bin_dir takes highest priority
+        let bin_foxtrace = bin_dir.join("foxtrace.exe");
+        fs::write(&bin_foxtrace, b"MZ").expect("write bin foxtrace");
+        let found = discover_browser_exe_from_roots(&bin_dir, std::slice::from_ref(&root));
+        assert_eq!(found, bin_foxtrace);
+    }
+
+    #[test]
+    fn wasmi_sandbox_runs_function_and_traps_on_out_of_fuel() {
+        let wasm_bytes = wat::parse_str(
+            r#"(module
+                (func (export "add") (param i32 i32) (result i32)
+                    local.get 0
+                    local.get 1
+                    i32.add)
+                (func (export "inf")
+                    (loop $l br $l))
+            )"#,
+        )
+        .expect("wat");
+
+        let ok_res = run_wasm_bytes(
+            &wasm_bytes,
+            &WasmRunRequest {
+                export_name: "add".to_owned(),
+                args: vec![
+                    WasmTypedVal {
+                        val_type: "i32".to_owned(),
+                        value: json!(19),
+                    },
+                    WasmTypedVal {
+                        val_type: "i32".to_owned(),
+                        value: json!(23),
+                    },
+                ],
+                fuel_limit: Some(10_000),
+            },
+        )
+        .expect("run add");
+        assert!(ok_res.ok);
+        assert_eq!(ok_res.results[0].value, json!(42));
+        assert!(ok_res.fuel_consumed > 0);
+
+        let trap_res = run_wasm_bytes(
+            &wasm_bytes,
+            &WasmRunRequest {
+                export_name: "inf".to_owned(),
+                args: vec![],
+                fuel_limit: Some(500),
+            },
+        )
+        .expect("run inf");
+        assert!(!trap_res.ok);
+        assert!(trap_res.trap.is_some());
+    }
+
+    #[tokio::test]
+    async fn end_to_end_http_api_over_synthetic_session() {
+        let fx = build_synthetic_fixture();
+        let app = build_router(Arc::clone(&fx.state));
+        let tok = Some(fx.state.bearer_token.as_str());
+
+        // 1. Health is unauthenticated; protected routes reject missing/bad bearer token
+        let (st, health) = send_json(&app, Method::GET, "/api/health", None, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["status"], "ok");
+
+        let (st, _) = send_json(&app, Method::GET, "/api/sessions", None, None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        let (st, _) = send_json(&app, Method::GET, "/api/sessions", Some("wrong"), None).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 2. Sessions list + Completeness verdict
+        let (st, list) = send_json(&app, Method::GET, "/api/sessions", tok, None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(list["sessions"][0]["id"], fx.session_id);
+        assert_eq!(list["sessions"][0]["completeness_verdict"], "complete");
+
+        let (st, comp) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/completeness", fx.session_id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(comp["verdict"], "complete");
+        assert_eq!(comp["total_dropped"], 0);
+
+        // 3. Traffic list, detail with gzip decode, and Redacted HAR
+        let (st, traffic) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/traffic?method=POST", fx.session_id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(traffic["total"], 1);
+        assert_eq!(traffic["items"][0]["request_id"], 7);
+
+        let (st, detail) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/traffic/7", fx.session_id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            detail["response_body"]["preview_utf8"]
+                .as_str()
+                .expect("decoded gzip preview")
+                .contains("super-secret-jwt")
+        );
+
+        let (st, har) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/export/har?redacted=true", fx.session_id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let har_str = har.to_string();
+        assert!(!har_str.contains("topsecret"));
+        assert!(!har_str.contains("super-secret-jwt"));
+        assert!(!har_str.contains("secret123"));
+        assert!(har_str.contains("[REDACTED]"));
+
+        // 4. Fingerprints & Canvas blob fetch
+        let (st, fp) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/fingerprints", fx.session_id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fp["total_hits"], 1);
+        assert_eq!(fp["canvas_artifacts"][0]["sha256"], fx.png_sha);
+
+        // 5. Sources, Oxc Deobfuscate, Wasm Inspect & Wasm Run
+        let (st, deob) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/sessions/{}/sources/{}/deobfuscate", fx.session_id, fx.js_sha),
+            tok,
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            deob["deobfuscated_code"]
+                .as_str()
+                .expect("deob code")
+                .contains("navigator.userAgent")
+        );
+        assert!(
+            deob["deobfuscated_code"]
+                .as_str()
+                .expect("deob code")
+                .contains("\"_3\"")
+        );
+
+        let (st, wasm_info) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/sources/{}/wasm/inspect", fx.session_id, fx.wasm_sha),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(wasm_info["valid"], true);
+        assert_eq!(wasm_info["exports"].as_array().expect("exports").len(), 2);
+
+        let (st, wasm_run) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/sessions/{}/sources/{}/wasm/run", fx.session_id, fx.wasm_sha),
+            tok,
+            Some(json!({
+                "export_name": "add_mul",
+                "args": [
+                    { "type": "i32", "value": 5 },
+                    { "type": "i32", "value": 7 }
+                ],
+                "fuel_limit": 50000
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(wasm_run["ok"], true);
+        assert_eq!(wasm_run["results"][0]["value"], 24);
+
+        // 6. Flow lineage & Backend detection
+        let (st, flow) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/flow", fx.session_id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(flow["lineages"][0]["request_id"], 7);
+        assert_eq!(flow["lineages"][0]["stack"][0]["function_name"], "fetchToken");
+
+        let (st, det) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{}/backend", fx.session_id),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(det["detections"][0]["rule_id"], "cdn-cloudflare");
+        assert_eq!(det["detections"][0]["confidence"], "high");
+        assert_eq!(det["api_routes"][0]["path_pattern"], "/v1/{id}");
+
+        // 7. Notebook & Collection atomic save
+        let (st, nb) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/sessions/{}/notebook", fx.session_id),
+            tok,
+            Some(json!({
+                "version": 1,
+                "notes": [{ "id": "n1", "title": "Token", "markdown": "Found it", "pinned_request_ids": [7] }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(nb["notes"][0]["title"], "Token");
+
+        // 8. Decode tools (JWT + Float32 diff)
+        let (st, jwt) = send_json(
+            &app,
+            Method::POST,
+            "/api/tools/decode",
+            tok,
+            Some(json!({
+                "mode": "jwt",
+                "input": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMSJ9.sig"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(jwt["output_json"]["payload"]["sub"], "user1");
+
+        let (st, fdiff) = send_json(
+            &app,
+            Method::POST,
+            "/api/tools/decode",
+            tok,
+            Some(json!({
+                "mode": "float32_diff",
+                "input": "[1.0, 2.0, 3.0]",
+                "compare_input": "[1.0, 2.5, 3.0]"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(fdiff["output_json"]["identical"], false);
+        assert_eq!(fdiff["output_json"]["mismatch_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn hydrates_header_artifacts_zstd_redaction_and_source_filtering() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sessions_dir = tmp.path().join("sessions");
+        let session_id = "s_hydrate_001";
+        let session_dir = sessions_dir.join(session_id);
+        fs::create_dir_all(&session_dir).expect("create session dir");
+
+        fs::write(
+            session_dir.join("session.json"),
+            serde_json::to_vec_pretty(&json!({
+                "id": session_id,
+                "session_id_num": 99,
+                "name": "hydration-test",
+                "started_at_unix_ms": 1766728000000u64,
+                "stopped_at_unix_ms": 1766728010000u64,
+                "metadata_only": false,
+                "quiet_mode": true,
+                "capture_canvas_images": true,
+                "category_mask": 8190
+            }))
+            .expect("session.json"),
+        )
+        .expect("write session.json");
+
+        let full_url = "https://api.example.test/v1/media/detail/?device_platform=webapp&app_id=6383&author_id=42&session_token=secret_sess_tok_999&req_sig=XYZnontruncated1234567890abcdef";
+        let req_headers_blob = serde_json::to_vec(&json!({
+            "__url": full_url,
+            "__method": "GET",
+            "Authorization": "Bearer live-secret-bearer",
+            "x-csrf-token": "csrf-val-777",
+            "x-author": "public-author-header",
+            "Cookie": "sessionid=abc123; client_id=def456"
+        }))
+        .expect("req headers json");
+        let req_hdr_sha = write_blob(&session_dir, &req_headers_blob);
+
+        let resp_headers_blob = serde_json::to_vec(&json!({
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Encoding": "zstd",
+            "server": "cloudflare",
+            "cf-ray": "99aa11bb-SIN",
+            "set-cookie": "sid=cookie-secret-1; Path=/\ncsrftok=cookie-secret-2; Path=/"
+        }))
+        .expect("resp headers json");
+        let resp_hdr_sha = write_blob(&session_dir, &resp_headers_blob);
+
+        let resp_plain = serde_json::to_vec(&json!({
+            "status_code": 0,
+            "author": { "nickname": "Alice", "author_id": "u_42", "authority": "creator" },
+            "keyboard": "us",
+            "hotkey": "ctrl+k",
+            "session_token": "secret-body-sess-token",
+            "authorization": "Bearer body-auth-secret",
+            "access_token": "acc-secret-1",
+            "api_key": "k-secret-2",
+            "session_id": "sess-secret-3",
+            "req_sig": "sig_value_visible"
+        }))
+        .expect("resp plain json");
+        let resp_zstd = zstd::encode_all(&resp_plain[..], 3).expect("zstd encode");
+        let resp_body_sha = write_blob(&session_dir, &resp_zstd);
+
+        let stack_blob = serde_json::to_vec(&json!({
+            "frames": [
+                {"function_name": "signRequest", "url": "https://cdn.example.test/signer.js", "line": 42, "column": 11},
+                {"function_name": "dispatchFetch", "url": "https://cdn.example.test/app.js", "line": 88, "column": 3}
+            ]
+        }))
+        .expect("stack json");
+        let stack_sha = write_blob(&session_dir, &stack_blob);
+
+        let page_js = b"function signRequest(){return!1;}";
+        let page_js_sha = write_blob(&session_dir, page_js);
+        let res_js = b"const internalRes = 1;";
+        let res_js_sha = write_blob(&session_dir, res_js);
+        let chrome_js = b"const internalChrome = 2;";
+        let chrome_js_sha = write_blob(&session_dir, chrome_js);
+        let ext_js = b"const internalExt = 3;";
+        let ext_js_sha = write_blob(&session_dir, ext_js);
+        let about_js = b"const internalAbout = 4;";
+        let about_js_sha = write_blob(&session_dir, about_js);
+
+        let manifest_entries = vec![
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 201,
+                creator_event_id: 2,
+                request_id: 11,
+                kind: ArtifactKind::HttpRequestBody,
+                sha256: req_hdr_sha.clone(),
+                byte_length: req_headers_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{req_hdr_sha}.bin", &req_hdr_sha[..2]),
+                deduplicated: false,
+                metadata: None,
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 202,
+                creator_event_id: 3,
+                request_id: 11,
+                kind: ArtifactKind::HttpResponseBody,
+                sha256: resp_hdr_sha.clone(),
+                byte_length: resp_headers_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{resp_hdr_sha}.bin", &resp_hdr_sha[..2]),
+                deduplicated: false,
+                metadata: None,
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 203,
+                creator_event_id: 4,
+                request_id: 11,
+                kind: ArtifactKind::HttpResponseBody,
+                sha256: resp_body_sha.clone(),
+                byte_length: resp_zstd.len() as u64,
+                blob_rel_path: format!("blobs/{}/{resp_body_sha}.bin", &resp_body_sha[..2]),
+                deduplicated: false,
+                metadata: None,
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 204,
+                creator_event_id: 5,
+                request_id: 11,
+                kind: ArtifactKind::Unknown,
+                sha256: stack_sha.clone(),
+                byte_length: stack_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{stack_sha}.bin", &stack_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "kind": "request_initiator_stack" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 205,
+                creator_event_id: 6,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: page_js_sha.clone(),
+                byte_length: page_js.len() as u64,
+                blob_rel_path: format!("blobs/{}/{page_js_sha}.bin", &page_js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "https://cdn.example.test/bdms.js" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 206,
+                creator_event_id: 7,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: res_js_sha.clone(),
+                byte_length: res_js.len() as u64,
+                blob_rel_path: format!("blobs/{}/{res_js_sha}.bin", &res_js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "resource://gre/modules/App.sys.mjs" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 207,
+                creator_event_id: 8,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: chrome_js_sha.clone(),
+                byte_length: chrome_js.len() as u64,
+                blob_rel_path: format!("blobs/{}/{chrome_js_sha}.bin", &chrome_js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "chrome://browser/content/browser.js" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 208,
+                creator_event_id: 9,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: ext_js_sha.clone(),
+                byte_length: ext_js.len() as u64,
+                blob_rel_path: format!("blobs/{}/{ext_js_sha}.bin", &ext_js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "moz-extension://1234/content.js" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 99,
+                artifact_id: 209,
+                creator_event_id: 10,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: about_js_sha.clone(),
+                byte_length: about_js.len() as u64,
+                blob_rel_path: format!("blobs/{}/{about_js_sha}.bin", &about_js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "about:blank" })),
+            },
+        ];
+        let mut manifest_buf = String::new();
+        for entry in manifest_entries {
+            manifest_buf.push_str(&serde_json::to_string(&entry).expect("manifest json"));
+            manifest_buf.push('\n');
+        }
+        fs::write(session_dir.join("manifest.jsonl"), manifest_buf).expect("write manifest");
+
+        // Simulate 128-byte truncated inline payloads on RequestInitiated/Headers/Stack.
+        let mut ev1 = base_event(
+            1,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(r#"{"method":"GET","url":"https://api.example.test/v1/media/detail/?device_platform=web"#),
+        );
+        ev1.request_id = 11;
+        ev1.flags = EventFlags::PAYLOAD_TRUNCATED;
+
+        let mut ev2 = base_event(
+            2,
+            EventCategory::Network,
+            EventType::RequestHeaders,
+            Some(r#"{"Authorization":"Bearer live-secret-bea"#),
+        );
+        ev2.request_id = 11;
+        ev2.artifact_id = 201;
+        ev2.flags = EventFlags::PAYLOAD_TRUNCATED;
+
+        let mut ev3 = base_event(
+            3,
+            EventCategory::Network,
+            EventType::ResponseHeaders,
+            Some(r#"{"Content-Type":"application/json; charset=utf-8","Content-Enco"#),
+        );
+        ev3.request_id = 11;
+        ev3.artifact_id = 202;
+        ev3.status_code = 200;
+        ev3.flags = EventFlags::PAYLOAD_TRUNCATED;
+
+        let mut ev4 = base_event(4, EventCategory::Network, EventType::ResponseBody, None);
+        ev4.request_id = 11;
+        ev4.artifact_id = 203;
+        ev4.encoded_data_length = resp_zstd.len() as i64;
+        ev4.decoded_body_length = resp_plain.len() as i64;
+
+        let mut ev5 = base_event(
+            5,
+            EventCategory::Network,
+            EventType::RequestInitiatorStack,
+            Some(r#"[{"function_name":"signRequest","url":"https://cdn.example"#),
+        );
+        ev5.request_id = 11;
+        ev5.artifact_id = 204;
+        ev5.flags = EventFlags::PAYLOAD_TRUNCATED;
+
+        let mut ev6 = base_event(6, EventCategory::Network, EventType::RequestCompleted, None);
+        ev6.request_id = 11;
+        ev6.status_code = 200;
+
+        let mut events_buf = String::new();
+        for ev in [ev1, ev2, ev3, ev4, ev5, ev6] {
+            events_buf.push_str(&serde_json::to_string(&ev).expect("ev json"));
+            events_buf.push('\n');
+        }
+        fs::write(session_dir.join("events.jsonl"), events_buf).expect("write events");
+
+        let supervisor = SessionSupervisor::new(SupervisorConfig {
+            sessions_dir: sessions_dir.clone(),
+            bin_dir: tmp.path().join("bin"),
+            browser_exe: tmp.path().join("bin").join("foxtrace.exe"),
+        });
+        let state = Arc::new(AppState {
+            sessions_dir,
+            bearer_token: "test-bearer-token-hydrate-0123456789".to_owned(),
+            supervisor,
+            deob_exe: None,
+            backend_rules: load_rules(None).expect("load builtin rules"),
+        });
+        let app = build_router(Arc::clone(&state));
+        let tok = Some(state.bearer_token.as_str());
+
+        // 1. query_traffic hydrates __url, path, and content_type from artifacts
+        let (st, traffic) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/traffic?search=req_sig"),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(traffic["total"], 1);
+        assert_eq!(traffic["items"][0]["url"], full_url);
+        assert_eq!(traffic["items"][0]["path"], "/v1/media/detail/");
+        assert_eq!(
+            traffic["items"][0]["content_type"],
+            "application/json; charset=utf-8"
+        );
+
+        // 2. get_request_detail hydrates zstd body, omits __url/__method headers, and redacts safely
+        let (st, detail) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/traffic/11?redacted=true"),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let req_hdrs = detail["request_headers"].as_array().expect("req headers");
+        assert!(!req_hdrs.iter().any(|h| h["name"] == "__url" || h["name"] == "__method"));
+        assert_eq!(
+            req_hdrs
+                .iter()
+                .find(|h| h["name"] == "Authorization")
+                .expect("Authorization")["value"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            req_hdrs
+                .iter()
+                .find(|h| h["name"] == "x-csrf-token")
+                .expect("csrf")["value"],
+            "[REDACTED]"
+        );
+        assert_eq!(
+            req_hdrs
+                .iter()
+                .find(|h| h["name"] == "x-author")
+                .expect("x-author")["value"],
+            "public-author-header"
+        );
+
+        let summary_url = detail["summary"]["url"].as_str().expect("url");
+        assert!(summary_url.contains("author_id=42"));
+        assert!(summary_url.contains("session_token=[REDACTED]"));
+        assert!(summary_url.contains("req_sig=XYZnontruncated1234567890abcdef"));
+        assert!(!summary_url.contains("secret_sess_tok_999"));
+
+        let body_text = detail["response_body"]["preview_utf8"]
+            .as_str()
+            .expect("zstd decoded body");
+        let body_json: Value = serde_json::from_str(body_text).expect("decoded body json");
+        assert_eq!(body_json["author"]["nickname"], "Alice");
+        assert_eq!(body_json["author"]["author_id"], "u_42");
+        assert_eq!(body_json["author"]["authority"], "creator");
+        assert_eq!(body_json["keyboard"], "us");
+        assert_eq!(body_json["hotkey"], "ctrl+k");
+        assert_eq!(body_json["req_sig"], "sig_value_visible");
+        assert_eq!(body_json["session_token"], "[REDACTED]");
+        assert_eq!(body_json["authorization"], "[REDACTED]");
+        assert_eq!(body_json["access_token"], "[REDACTED]");
+        assert_eq!(body_json["api_key"], "[REDACTED]");
+        assert_eq!(body_json["session_id"], "[REDACTED]");
+
+        // Hydrated initiator_stack has both frames
+        let stack = detail["initiator_stack"].as_array().expect("stack");
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack[0]["function_name"], "signRequest");
+        assert_eq!(stack[1]["function_name"], "dispatchFetch");
+
+        // 3. backend_detect sees hydrated response headers (cloudflare) & full routes
+        let (st, det) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/backend"),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(
+            det["detections"]
+                .as_array()
+                .expect("detections")
+                .iter()
+                .any(|d| d["rule_id"] == "cdn-cloudflare")
+        );
+
+        // 4. list_sources excludes internal schemes by default and includes with include_internal=true
+        let (st, srcs_default) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/sources"),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(srcs_default["total"], 1);
+        assert_eq!(srcs_default["items"][0]["sha256"], page_js_sha);
+
+        let (st, srcs_all) = send_json(
+            &app,
+            Method::GET,
+            &format!("/api/sessions/{session_id}/sources?include_internal=true"),
+            tok,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(srcs_all["total"], 5);
+    }
+
+    #[test]
+    fn redaction_boundaries_zstd_cap_and_browser_launch_args() {
+        // Benign words containing auth/key must NOT be redacted
+        assert!(!is_sensitive_key("author"));
+        assert!(!is_sensitive_key("authority"));
+        assert!(!is_sensitive_key("author_id"));
+        assert!(!is_sensitive_key("authorInfo"));
+        assert!(!is_sensitive_key("keyboard"));
+        assert!(!is_sensitive_key("hotkey"));
+        assert!(!is_sensitive_key("req_sig"));
+        assert!(!is_sensitive_header("X-Author"));
+
+        // Real secrets must be redacted
+        assert!(is_sensitive_key("authorization"));
+        assert!(is_sensitive_key("auth"));
+        assert!(is_sensitive_key("auth_token"));
+        assert!(is_sensitive_key("session_token"));
+        assert!(is_sensitive_key("x-csrf-token"));
+        assert!(is_sensitive_key("access_token"));
+        assert!(is_sensitive_key("refresh_token"));
+        assert!(is_sensitive_key("id_token"));
+        assert!(is_sensitive_key("api_key"));
+        assert!(is_sensitive_key("apikey"));
+        assert!(is_sensitive_key("session_id"));
+        assert!(is_sensitive_key("sessionid"));
+        assert!(is_sensitive_key("private_key"));
+        assert!(is_sensitive_key("password"));
+        assert!(is_sensitive_key("passwd"));
+        assert!(is_sensitive_key("secret"));
+        assert!(is_sensitive_header("Authorization"));
+        assert!(is_sensitive_header("X-Csrf-Token"));
+        assert!(is_sensitive_header("Cookie"));
+        assert!(is_sensitive_header("Set-Cookie"));
+
+        // zstd bounded decompression rejects > 2 MiB zip-bomb payloads
+        let bomb_plain = vec![b'A'; (2 * 1024 * 1024) + 1024];
+        let bomb_zstd = zstd::encode_all(&bomb_plain[..], 3).expect("encode zstd bomb");
+        assert!(decompress_bounded(&bomb_zstd, "zstd").is_none());
+
+        let small_zstd = zstd::encode_all(&b"{\"ok\":true}"[..], 3).expect("encode zstd");
+        assert_eq!(
+            decompress_bounded(&small_zstd, "zstd").as_deref(),
+            Some(&b"{\"ok\":true}"[..])
+        );
+
+        // Session isolation args (-wait-for-browser keeps launcher alive for clean shutdown) & 6s drain
+        let profile = Path::new(r"C:\foxtrace-test\sessions\s_1\profile");
+        let args = build_browser_launch_args(profile, Some("https://app.example.test"));
+        let strs: Vec<String> = args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            strs,
+            vec![
+                "-wait-for-browser",
+                "-profile",
+                r"C:\foxtrace-test\sessions\s_1\profile",
+                "-no-remote",
+                "https://app.example.test"
+            ]
+        );
+        assert_eq!(BROWSER_GRACEFUL_SHUTDOWN_MS, 6_000);
+    }
+
+    #[test]
+    fn vm_dispatch_aliases_and_internal_source_url_filters() {
+        // 1. Live SpiderMonkey Wasm dispatch payloads from s_1798275624385_6d06171d
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_vm_live");
+        fs::create_dir_all(&sdir).expect("mkdir");
+        fs::write(
+            sdir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "id": "s_vm_live",
+                "session_id_num": 77,
+                "wasm_dispatch": true
+            }))
+            .expect("session.json"),
+        )
+        .expect("write session.json");
+
+        let mut ev_br = base_event(
+            88,
+            EventCategory::Vm,
+            EventType::WasmDispatchObservation,
+            Some(r#"{"module_hash":"7db7b0f0a2db4177dec56f4d3e35a0aca543d3ff27950e126f9a40d7256cfe13","func_index":4,"arm_selector":0}"#),
+        );
+        ev_br.invocation_id = 21;
+        let mut ev_ci = base_event(
+            89,
+            EventCategory::Vm,
+            EventType::WasmDispatchObservation,
+            Some(r#"{"module_hash":"7db7b0f0a2db4177dec56f4d3e35a0aca543d3ff27950e126f9a40d7256cfe13","slot_index":0,"callee_func_index":0}"#),
+        );
+        ev_ci.invocation_id = 21;
+        let mut ev_ci_slot_only = base_event(
+            90,
+            EventCategory::Vm,
+            EventType::WasmDispatchObservation,
+            Some(r#"{"module_hash":"7db7b0f0a2db4177dec56f4d3e35a0aca543d3ff27950e126f9a40d7256cfe13","slot_index":1}"#),
+        );
+        ev_ci_slot_only.invocation_id = 21;
+        let mut ev_trap = base_event(
+            91,
+            EventCategory::Vm,
+            EventType::WasmExecutionOutcome,
+            Some(r#"{"module_hash":"7db7b0f0a2db4177dec56f4d3e35a0aca543d3ff27950e126f9a40d7256cfe13","trap":"unreachable"}"#),
+        );
+        ev_trap.invocation_id = 21;
+        let mut ev_js = base_event(
+            92,
+            EventCategory::Vm,
+            EventType::JsDispatchObservation,
+            Some(r#"{"script_url":"http://127.0.0.1/vm_signer.js","bytecode_offset":42}"#),
+        );
+        ev_js.invocation_id = 21;
+
+        let ev_lines = [ev_br, ev_ci, ev_ci_slot_only, ev_trap, ev_js]
+            .iter()
+            .map(|e| serde_json::to_string(e).expect("json"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(sdir.join("events.jsonl"), ev_lines).expect("write events");
+
+        let br_alias = query_vm(
+            &sdir,
+            "s_vm_live",
+            &VmQuery {
+                dispatch_kind: Some("wasm_br_table".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("query wasm_br_table");
+        assert_eq!(br_alias.total, 1);
+        assert_eq!(br_alias.observations[0].arm_selector, Some(0));
+
+        let br_short = query_vm(
+            &sdir,
+            "s_vm_live",
+            &VmQuery {
+                dispatch_kind: Some("br_table".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("query br_table");
+        assert_eq!(br_short.total, 1);
+
+        let ci_alias = query_vm(
+            &sdir,
+            "s_vm_live",
+            &VmQuery {
+                dispatch_kind: Some("wasm_call_indirect".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("query wasm_call_indirect");
+        assert_eq!(ci_alias.total, 2);
+
+        let ci_short = query_vm(
+            &sdir,
+            "s_vm_live",
+            &VmQuery {
+                dispatch_kind: Some("call_indirect".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("query call_indirect");
+        assert_eq!(ci_short.total, 2);
+
+        let trap_res = query_vm(
+            &sdir,
+            "s_vm_live",
+            &VmQuery {
+                dispatch_kind: Some("wasm_trap".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("query wasm_trap");
+        assert_eq!(trap_res.total, 1);
+
+        let js_res = query_vm(
+            &sdir,
+            "s_vm_live",
+            &VmQuery {
+                dispatch_kind: Some("js_dispatch".to_owned()),
+                ..VmQuery::default()
+            },
+        )
+        .expect("query js_dispatch");
+        assert_eq!(js_res.total, 1);
+
+        // 2. Browser-internal source URL filter (incl. moz-src://, builtin-addons/, browser/chrome/)
+        assert!(is_browser_internal_source_url("moz-src:///toolkit/actors/UAWidgetsChild.sys.mjs"));
+        assert!(is_browser_internal_source_url(
+            "file:///C:/foxtrace-test/dist/foxtrace-win64/browser/chrome/browser/builtin-addons/webcompat/experiment-apis/aboutConfigPrefs.js"
+        ));
+        assert!(is_browser_internal_source_url("file:///C:/app/browser/chrome/devtools/init.js"));
+        assert!(is_browser_internal_source_url("resource://gre/modules/Timer.sys.mjs"));
+        assert!(is_browser_internal_source_url("chrome://global/content/elements/videocontrols.js"));
+        assert!(is_browser_internal_source_url("moz-extension://9a310967/run.js"));
+        assert!(is_browser_internal_source_url("about:blank"));
+        assert!(!is_browser_internal_source_url("http://127.0.0.1:55982/static/vm_signer.js"));
+        assert!(!is_browser_internal_source_url("https://app.example.test/app.js"));
+        assert!(!is_browser_internal_source_url("file:///C:/dev/project/demo.js"));
+    }
+}

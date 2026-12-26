@@ -1,0 +1,481 @@
+diff --git a/js/src/wasm/WasmBuiltins.h b/js/src/wasm/WasmBuiltins.h
+--- a/js/src/wasm/WasmBuiltins.h
++++ b/js/src/wasm/WasmBuiltins.h
+@@ -118,6 +118,8 @@
+   TableSet,
+   TableSize,
+   RefFunc,
++  FoxTraceWasmBrTable,
++  FoxTraceWasmCallIndirect,
+   PostBarrierEdge,
+   PostBarrierEdgePrecise,
+   PostBarrierWholeCell,
+@@ -248,6 +250,8 @@
+ extern const SymbolicAddressSignature SASigMemDiscardM64;
+ extern const SymbolicAddressSignature SASigMemDiscardSharedM64;
+ extern const SymbolicAddressSignature SASigMemInitM32;
++extern const SymbolicAddressSignature SASigFoxTraceWasmBrTable;
++extern const SymbolicAddressSignature SASigFoxTraceWasmCallIndirect;
+ extern const SymbolicAddressSignature SASigMemInitM64;
+ extern const SymbolicAddressSignature SASigTableCopy;
+ extern const SymbolicAddressSignature SASigElemDrop;
+diff --git a/js/src/wasm/WasmBuiltins.cpp b/js/src/wasm/WasmBuiltins.cpp
+--- a/js/src/wasm/WasmBuiltins.cpp
++++ b/js/src/wasm/WasmBuiltins.cpp
+@@ -15,6 +15,8 @@
+  */
+ 
+ #include "wasm/WasmBuiltins.h"
++
++#include "foxtrace/FoxTracePolicy.h"
+ 
+ #include "mozilla/Atomics.h"
+ #include "mozilla/ScopeExit.h"
+@@ -252,6 +254,20 @@
+     _ThrowReported,
+     4,
+     {_PTR, _I64, _I64, _PTR, _END}};
++constexpr SymbolicAddressSignature SASigFoxTraceWasmBrTable = {
++    SymbolicAddress::FoxTraceWasmBrTable,
++    _VOID,
++    _Infallible,
++    _NoTrap,
++    4,
++    {_PTR, _I32, _I32, _I32, _END}};
++constexpr SymbolicAddressSignature SASigFoxTraceWasmCallIndirect = {
++    SymbolicAddress::FoxTraceWasmCallIndirect,
++    _VOID,
++    _Infallible,
++    _NoTrap,
++    5,
++    {_PTR, _I32, _I32, _I32, _I32, _END}};
+ constexpr SymbolicAddressSignature SASigMemInitM32 = {
+     SymbolicAddress::MemInitM32,
+     _VOID,
+@@ -1035,6 +1051,67 @@
+ #ifdef ENABLE_WASM_JSPI
+   MOZ_ASSERT(!cx->wasm().onContStack());
+ #endif
++
++  const wasm::TrapData& foxtraceTd = activation->wasmTrapData();
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled()) &&
++      foxtraceTd.trap != Trap::CheckInterrupt &&
++      foxtraceTd.trap != Trap::ThrowReported) {
++    const char* trapName = "trap";
++    switch (foxtraceTd.trap) {
++      case Trap::Unreachable:
++        trapName = "unreachable";
++        break;
++      case Trap::IntegerOverflow:
++        trapName = "int_overflow";
++        break;
++      case Trap::InvalidConversionToInteger:
++        trapName = "invalid_conv";
++        break;
++      case Trap::IntegerDivideByZero:
++        trapName = "div_by_zero";
++        break;
++      case Trap::IndirectCallToNull:
++        trapName = "call_null";
++        break;
++      case Trap::IndirectCallBadSig:
++        trapName = "call_badsig";
++        break;
++      case Trap::NullPointerDereference:
++        trapName = "null_deref";
++        break;
++      case Trap::BadCast:
++        trapName = "bad_cast";
++        break;
++      case Trap::OutOfBounds:
++        trapName = "oob";
++        break;
++      case Trap::UnalignedAccess:
++        trapName = "unaligned";
++        break;
++      case Trap::StackOverflow:
++        trapName = "stack_overflow";
++        break;
++      case Trap::Unimplemented:
++        trapName = "unimplemented";
++        break;
++      default:
++        break;
++    }
++    const CodeRange* ftCr = nullptr;
++    const CodeBlock* ftCb = LookupCodeBlock(foxtraceTd.unwoundPC, &ftCr);
++    char ftSha[65] = {};
++    uint32_t ftFuncIdx = 0;
++    if (ftCb && ftCb->code) {
++      (void)mozilla::foxtrace::LookupWasmModuleHash(
++          reinterpret_cast<uintptr_t>(&ftCb->code->codeMeta()), ftSha);
++    }
++    if (ftCr && ftCr->isFunction()) {
++      ftFuncIdx = ftCr->funcIndex();
++    }
++    mozilla::foxtrace::NotifyWasmTrap(
++        ftSha, ftFuncIdx, foxtraceTd.trapSite.bytecodeOffset.offset(),
++        trapName);
++  }
+ 
+   switch (activation->wasmTrapData().trap) {
+     case Trap::Unreachable: {
+@@ -1735,6 +1812,18 @@
+       *abiType = Args_General_GeneralInt32;
+       MOZ_ASSERT(*abiType == ToABIType(SASigRefFunc));
+       return FuncCast(Instance::refFunc, *abiType);
++    case SymbolicAddress::FoxTraceWasmBrTable:
++      *abiType = MakeABIFunctionType(
++          ABIType::Void,
++          {ABIType::General, ABIType::Int32, ABIType::Int32,
++           ABIType::Int32});
++      return FuncCast(Instance::foxtraceWasmBrTable, *abiType);
++    case SymbolicAddress::FoxTraceWasmCallIndirect:
++      *abiType = MakeABIFunctionType(
++          ABIType::Void,
++          {ABIType::General, ABIType::Int32, ABIType::Int32,
++           ABIType::Int32, ABIType::Int32});
++      return FuncCast(Instance::foxtraceWasmCallIndirect, *abiType);
+     case SymbolicAddress::PostBarrierEdge:
+       *abiType = Args_Int32_GeneralGeneral;
+       MOZ_ASSERT(*abiType == ToABIType(SASigPostBarrierEdge));
+@@ -1985,6 +2074,8 @@
+     case SymbolicAddress::TableSet:
+     case SymbolicAddress::TableSize:
+     case SymbolicAddress::RefFunc:
++    case SymbolicAddress::FoxTraceWasmBrTable:
++    case SymbolicAddress::FoxTraceWasmCallIndirect:
+     case SymbolicAddress::PostBarrierEdge:
+     case SymbolicAddress::PostBarrierEdgePrecise:
+     case SymbolicAddress::PostBarrierWholeCell:
+diff --git a/js/src/wasm/WasmFrameIter.cpp b/js/src/wasm/WasmFrameIter.cpp
+--- a/js/src/wasm/WasmFrameIter.cpp
++++ b/js/src/wasm/WasmFrameIter.cpp
+@@ -2496,6 +2496,10 @@
+       return "call to native table.size function";
+     case SymbolicAddress::RefFunc:
+       return "call to native ref.func function";
++    case SymbolicAddress::FoxTraceWasmBrTable:
++      return "foxtrace wasm br_table probe";
++    case SymbolicAddress::FoxTraceWasmCallIndirect:
++      return "foxtrace wasm call_indirect probe";
+     case SymbolicAddress::PostBarrierEdge:
+     case SymbolicAddress::PostBarrierEdgePrecise:
+     case SymbolicAddress::PostBarrierWholeCell:
+diff --git a/js/src/wasm/WasmCompile.cpp b/js/src/wasm/WasmCompile.cpp
+--- a/js/src/wasm/WasmCompile.cpp
++++ b/js/src/wasm/WasmCompile.cpp
+@@ -20,6 +20,7 @@
+ #include <cstdint>
+ 
+ #include "foxtrace/FoxTracePolicy.h"
++#include "foxtrace/FoxTraceSha256.h"
+ 
+ #include "js/Conversions.h"
+ #include "js/Equality.h"
+@@ -271,6 +272,9 @@
+   if (baseline && options.disableOptimizingCompiler) {
+     ion = false;
+   }
++  if (baseline && FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled())) {
++    ion = false;
++  }
+ 
+   // true iff the user requested debug code, and we're able to honour that.
+   bool forceDebug = JS::Prefs::wasm_baseline_debug() && baseline;
+@@ -286,10 +290,10 @@
+   bool forceTiering =
+       cx->options().testWasmAwaitTier2() || JitOptions.wasmDelayTier2;
+ 
+-  if (forceDebug) {
+-    // If --setpref=wasm_baseline_debug=true is specified and we can honour it
+-    // (because baseline is available), disable Ion and tiering so as to avoid
+-    // failures below.
++  if (forceDebug ||
++      (baseline && FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled()))) {
++    // If --setpref=wasm_baseline_debug=true or FoxTrace Wasm dispatch is
++    // active and baseline is available, disable Ion and tiering.
+     ion = false;
+     forceTiering = false;
+   }
+@@ -1019,6 +1023,23 @@
+                                moduleMeta)) {
+     return nullptr;
+   }
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled() ||
++                        mozilla::foxtrace::IsCategoryActive(mozilla::foxtrace::EventCategory::Wasm))) {
++    char ftSha[65] = {};
++    if (!bytecodeSource.hasCodeSection()) {
++      const BytecodeSpan env = bytecodeSource.envSpan();
++      mozilla::foxtrace::ComputeSha256Hex(env.data(), env.size(), ftSha);
++    } else {
++      const BytecodeSpan env = bytecodeSource.envSpan();
++      const BytecodeSpan code = bytecodeSource.codeSpan();
++      const BytecodeSpan tail = bytecodeSource.tailSpan();
++      mozilla::foxtrace::ComputeSha256Hex3(
++          env.data(), env.size(), code.data(), code.size(),
++          tail.data(), tail.size(), ftSha);
++    }
++    mozilla::foxtrace::RegisterWasmModuleHash(
++        reinterpret_cast<uintptr_t>(moduleMeta->codeMeta.get()), ftSha);
++  }
+ 
+   CompilerEnvironment compilerEnv(args);
+   compilerEnv.computeParameters(*moduleMeta);
+@@ -1321,6 +1342,16 @@
+       }
+     }
+   }
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled() ||
++                        mozilla::foxtrace::IsCategoryActive(mozilla::foxtrace::EventCategory::Wasm))) {
++    char ftSha[65] = {};
++    mozilla::foxtrace::ComputeSha256Hex3(
++        envBytes.begin(), envBytes.length(),
++        codeBytes.begin(), codeBytes.length(),
++        tailBytes.begin(), tailBytes.length(), ftSha);
++    mozilla::foxtrace::RegisterWasmModuleHash(
++        reinterpret_cast<uintptr_t>(&codeMeta), ftSha);
++  }
+   BytecodeBuffer bytecodeBuffer(&envBytes, &codeBytes, &tailBytes);
+   return mg.finishModule(BytecodeBufferOrSource(std::move(bytecodeBuffer)),
+                          *moduleMeta, streamEnd.completeTier2Listener);
+diff --git a/js/src/wasm/WasmBaselineCompile.cpp b/js/src/wasm/WasmBaselineCompile.cpp
+--- a/js/src/wasm/WasmBaselineCompile.cpp
++++ b/js/src/wasm/WasmBaselineCompile.cpp
+@@ -141,6 +141,8 @@
+ 
+ #include "wasm/WasmBaselineCompile.h"
+ 
++#include "foxtrace/FoxTracePolicy.h"
++
+ #include "wasm/WasmAnyRef.h"
+ #include "wasm/WasmBCClass.h"
+ #include "wasm/WasmBCDefs.h"
+@@ -4647,6 +4649,22 @@
+ 
+   if (deadCode_) {
+     return true;
++  }
++
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled())) {
++    if (!stk_.reserve(stk_.length() + 5)) {
++      return false;
++    }
++    RegI32 ftSel = popI32();
++    RegI32 ftCopy = needI32();
++    masm.move32(ftSel, ftCopy);
++    pushI32(ftSel);
++    pushI32(int32_t(func_.index));
++    pushI32(int32_t(bytecodeOffset().offset()));
++    pushI32(ftCopy);
++    if (!emitInstanceCall(SASigFoxTraceWasmBrTable)) {
++      return false;
++    }
+   }
+ 
+   // Don't use param registers for rc
+@@ -5684,6 +5702,24 @@
+ 
+   if (deadCode_) {
+     return true;
++  }
++
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled()) &&
++      codeMeta_.tables[tableIndex].addressType() == AddressType::I32) {
++    if (!stk_.reserve(stk_.length() + 6)) {
++      return false;
++    }
++    RegI32 ftSlot = popI32();
++    RegI32 ftCopy = needI32();
++    masm.move32(ftSlot, ftCopy);
++    pushI32(ftSlot);
++    pushI32(int32_t(func_.index));
++    pushI32(int32_t(bytecodeOffset().offset()));
++    pushI32(int32_t(tableIndex));
++    pushI32(ftCopy);
++    if (!emitInstanceCall(SASigFoxTraceWasmCallIndirect)) {
++      return false;
++    }
+   }
+ 
+   // Stack: ... arg1 .. argn callee
+diff --git a/js/src/wasm/WasmInstance.h b/js/src/wasm/WasmInstance.h
+--- a/js/src/wasm/WasmInstance.h
++++ b/js/src/wasm/WasmInstance.h
+@@ -686,6 +686,15 @@
+                                void* secondStringArg);
+   static void addSubI128(Instance* instance, uint32_t isAdd);
+   static void mulI64Wide(Instance* instance, uint32_t isSigned);
++  static void foxtraceWasmBrTable(Instance* instance,
++                                  uint32_t funcIndex,
++                                  uint32_t bytecodeOffset,
++                                  uint32_t selector);
++  static void foxtraceWasmCallIndirect(Instance* instance,
++                                       uint32_t funcIndex,
++                                       uint32_t bytecodeOffset,
++                                       uint32_t tableIndex,
++                                       uint32_t slotIndex);
+ };
+ 
+ bool ResultsToJSValue(JSContext* cx, ResultType type, void* registerResultLoc,
+diff --git a/js/src/wasm/WasmInstance.cpp b/js/src/wasm/WasmInstance.cpp
+--- a/js/src/wasm/WasmInstance.cpp
++++ b/js/src/wasm/WasmInstance.cpp
+@@ -18,7 +18,11 @@
+ #include "mozilla/DebugOnly.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <cstring>
+ #include <utility>
++
++#include "foxtrace/FoxTracePolicy.h"
+ 
+ #include "builtin/Math.h"
+ #include "builtin/String.h"
+@@ -58,6 +62,7 @@
+ #include "wasm/WasmModule.h"
+ #include "wasm/WasmModuleTypes.h"
+ #include "wasm/WasmPI.h"
++#include "wasm/WasmProcess.h"
+ #include "wasm/WasmStacks.h"
+ #include "wasm/WasmStubs.h"
+ #include "wasm/WasmTypeDef.h"
+@@ -2511,6 +2516,44 @@
+   js_free(instance->allocatedBase_);
+ }
+ 
++namespace {
++
++std::atomic<uint64_t> gFoxTraceWasmDefaultSamples{0};
++constexpr uint64_t kFoxTraceMaxDefaultWasmSamples = 4096u;
++
++bool FoxTraceReadInstanceMemory(void* aInstPtr, uint32_t aMemoryIndex,
++                                uint64_t aOffset, uint32_t aLength,
++                                uint8_t* aOutBuf,
++                                uint64_t* aOutTotalBytes) noexcept {
++  if (!aInstPtr || !aOutBuf || !aOutTotalBytes || aLength == 0 ||
++      aLength > 1024u * 1024u ||
++      aOffset > (UINT64_MAX - static_cast<uint64_t>(aLength))) {
++    return false;
++  }
++  auto* inst = static_cast<js::wasm::Instance*>(aInstPtr);
++  if (aMemoryIndex >= inst->codeMeta().memories.length()) {
++    return false;
++  }
++  WasmMemoryObject* mem = inst->memory(aMemoryIndex);
++  if (!mem) {
++    return false;
++  }
++  const uint64_t totalLen = static_cast<uint64_t>(mem->volatileMemoryLength());
++  *aOutTotalBytes = totalLen;
++  if (aOffset > totalLen ||
++      static_cast<uint64_t>(aLength) > (totalLen - aOffset)) {
++    return false;
++  }
++  uint8_t* base = inst->memoryBase(aMemoryIndex).unwrap();
++  if (!base) {
++    return false;
++  }
++  std::memcpy(aOutBuf, base + aOffset, aLength);
++  return true;
++}
++
++}  // namespace
++
+ bool Instance::init(JSContext* cx, const JSObjectVector& funcImports,
+                     const ValVector& globalImportValues,
+                     Handle<WasmMemoryObjectVector> memories,
+@@ -2952,10 +2995,92 @@
+     }
+   }
+ 
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsWasmDispatchEnabled())) {
++    char ftSha[65] = {};
++    (void)mozilla::foxtrace::LookupWasmModuleHash(
++        reinterpret_cast<uintptr_t>(&codeMeta()), ftSha);
++    (void)mozilla::foxtrace::NotifyRegisterWasmInstance(
++        this, ftSha, reinterpret_cast<uintptr_t>(realm_),
++        &FoxTraceReadInstanceMemory);
++  }
+   return true;
+ }
+ 
++/* static */ void Instance::foxtraceWasmBrTable(Instance* instance,
++                                                uint32_t funcIndex,
++                                                uint32_t bytecodeOffset,
++                                                uint32_t selector) {
++  if (!instance || !FOXTRACE_UNLIKELY(
++                       mozilla::foxtrace::IsWasmDispatchEnabled())) {
++    return;
++  }
++  char sha[65] = {};
++  (void)mozilla::foxtrace::LookupWasmModuleHash(
++      reinterpret_cast<uintptr_t>(&instance->codeMeta()), sha);
++  bool shouldEmit = false;
++  if (mozilla::foxtrace::HasArmedSites()) {
++    uint32_t siteId = 0;
++    shouldEmit = mozilla::foxtrace::MatchArmedSite(
++        mozilla::foxtrace::ArmedSiteKind::WasmBrTable, sha, bytecodeOffset,
++        &siteId);
++  } else {
++    const uint64_t n =
++        gFoxTraceWasmDefaultSamples.fetch_add(1u, std::memory_order_relaxed);
++    shouldEmit = (n < kFoxTraceMaxDefaultWasmSamples);
++  }
++  if (shouldEmit) {
++    mozilla::foxtrace::NotifyWasmDispatch(
++        0u, sha, funcIndex, bytecodeOffset, static_cast<int64_t>(selector), 0u,
++        0u, UINT32_MAX);
++  }
++}
++
++/* static */ void Instance::foxtraceWasmCallIndirect(Instance* instance,
++                                                     uint32_t funcIndex,
++                                                     uint32_t bytecodeOffset,
++                                                     uint32_t tableIndex,
++                                                     uint32_t slotIndex) {
++  if (!instance || !FOXTRACE_UNLIKELY(
++                       mozilla::foxtrace::IsWasmDispatchEnabled())) {
++    return;
++  }
++  char sha[65] = {};
++  (void)mozilla::foxtrace::LookupWasmModuleHash(
++      reinterpret_cast<uintptr_t>(&instance->codeMeta()), sha);
++  bool shouldEmit = false;
++  if (mozilla::foxtrace::HasArmedSites()) {
++    uint32_t siteId = 0;
++    shouldEmit = mozilla::foxtrace::MatchArmedSite(
++        mozilla::foxtrace::ArmedSiteKind::WasmCallIndirect, sha, bytecodeOffset,
++        &siteId);
++  } else {
++    const uint64_t n =
++        gFoxTraceWasmDefaultSamples.fetch_add(1u, std::memory_order_relaxed);
++    shouldEmit = (n < kFoxTraceMaxDefaultWasmSamples);
++  }
++  if (!shouldEmit) {
++    return;
++  }
++  uint32_t calleeFuncIndex = UINT32_MAX;
++  if (tableIndex < instance->tables().length()) {
++    const SharedTable& tbl = instance->tables()[tableIndex];
++    if (tbl && tbl->isFunction() && slotIndex < tbl->length()) {
++      const FunctionTableElem& elem = tbl->getFuncRef(slotIndex);
++      if (elem.code) {
++        const CodeRange* cr = nullptr;
++        const CodeBlock* cb = LookupCodeBlock(elem.code, &cr);
++        if (cb && cr && cr->isFunction()) {
++          calleeFuncIndex = cr->funcIndex();
++        }
++      }
++    }
++  }
++  mozilla::foxtrace::NotifyWasmDispatch(1u, sha, funcIndex, bytecodeOffset, 0,
++                                        tableIndex, slotIndex, calleeFuncIndex);
++}
++
+ Instance::~Instance() {
++  mozilla::foxtrace::NotifyUnregisterWasmInstance(this);
+   realm_->wasm.unregisterInstance(*this);
+ 
+   if (debugFilter_) {

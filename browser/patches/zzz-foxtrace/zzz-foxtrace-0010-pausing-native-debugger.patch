@@ -1,0 +1,78 @@
+diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
+--- a/js/src/vm/Interpreter.cpp
++++ b/js/src/vm/Interpreter.cpp
+@@ -505,11 +505,16 @@
+   });
+ 
+   bool ftForceInterp = false;
+-  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedSites())) {
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedSites() ||
++                        mozilla::foxtrace::HasActiveBreakpoints())) {
+     char ftSha[65] = {};
+-    if (mozilla::foxtrace::LookupScriptSourceHash(
+-            state.script()->scriptSource()->id(), ftSha) &&
+-        mozilla::foxtrace::ScriptHasActiveProbe(ftSha)) {
++    if (mozilla::foxtrace::HasActiveBreakpoints() &&
++        mozilla::foxtrace::gDebugSteppingActive.load(
++            std::memory_order_relaxed)) {
++      ftForceInterp = true;
++    } else if (mozilla::foxtrace::LookupScriptSourceHash(
++                   state.script()->scriptSource()->id(), ftSha) &&
++               mozilla::foxtrace::ScriptHasActiveProbe(ftSha)) {
+       ftForceInterp = true;
+     }
+   }
+@@ -2005,6 +2010,9 @@
+   INIT_COVERAGE();
+   COUNT_COVERAGE_MAIN();
+ 
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasActiveBreakpoints())) {
++    activation.enableInterruptsUnconditionally();
++  }
+   // Enter the interpreter loop starting at the current pc.
+   ADVANCE_AND_DISPATCH(0);
+ 
+@@ -2040,6 +2048,20 @@
+             goto error;
+           }
+         }
++      }
++
++      if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasActiveBreakpoints())) {
++        moreInterrupts = true;
++        char ftSha[65] = {};
++        (void)mozilla::foxtrace::LookupScriptSourceHash(
++            script->scriptSource()->id(), ftSha);
++        JS::LimitedColumnNumberOneOrigin ftCol;
++        const unsigned ftLine =
++            PCToLineNumber(script, REGS.pc, &ftCol);
++        mozilla::foxtrace::NotifyDebuggerCheck(
++            cx, ftSha, script->filename(),
++            static_cast<uint32_t>(ftLine),
++            ftCol.oneOriginValue(), false);
+       }
+ 
+       MOZ_ASSERT(activation.opMask() == EnableInterruptsPseudoOpcode);
+@@ -4147,6 +4169,22 @@
+     END_CASE(Instanceof)
+ 
+     CASE(Debugger) {
++      if (FOXTRACE_UNLIKELY(
++              mozilla::foxtrace::IsPausingDebuggerEnabled())) {
++        char ftSha[65] = {};
++        (void)mozilla::foxtrace::LookupScriptSourceHash(
++            script->scriptSource()->id(), ftSha);
++        JS::LimitedColumnNumberOneOrigin ftCol;
++        const unsigned ftLine =
++            PCToLineNumber(script, REGS.pc, &ftCol);
++        mozilla::foxtrace::NotifyDebuggerCheck(
++            cx, ftSha, script->filename(),
++            static_cast<uint32_t>(ftLine),
++            ftCol.oneOriginValue(), true);
++        if (mozilla::foxtrace::HasActiveBreakpoints()) {
++          activation.enableInterruptsUnconditionally();
++        }
++      }
+       if (!mozilla::foxtrace::IsQuietModeActive() &&
+           !DebugAPI::onDebuggerStatement(cx, REGS.fp())) {
+         goto error;

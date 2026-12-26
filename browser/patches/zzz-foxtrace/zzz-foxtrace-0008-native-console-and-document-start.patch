@@ -1,0 +1,36 @@
+diff --git a/js/src/vm/Realm.cpp b/js/src/vm/Realm.cpp
+--- a/js/src/vm/Realm.cpp
++++ b/js/src/vm/Realm.cpp
+@@ -473,7 +473,7 @@
+ }
+ 
+ bool Realm::hidesDebuggerCodeFromContent(BaseScript* script) const {
+-  return isDebuggee() && !isDebuggeeVisibleToContent() &&
++  return !isDebuggeeVisibleToContent() &&
+          IsHiddenDebuggerEvalCode(script);
+ }
+ 
+diff --git a/dom/base/nsGlobalWindowOuter.cpp b/dom/base/nsGlobalWindowOuter.cpp
+--- a/dom/base/nsGlobalWindowOuter.cpp
++++ b/dom/base/nsGlobalWindowOuter.cpp
+@@ -48,6 +48,7 @@
+ #include "mozilla/dom/WindowFeatures.h"  // WindowFeatures
+ #include "mozilla/dom/WindowGlobalChild.h"
+ #include "mozilla/dom/WindowProxyHolder.h"
++#include "mozilla/foxtrace/FoxTraceChild.h"
+ #include "mozilla/intl/LocaleService.h"
+ #include "nsArrayUtils.h"
+ #include "nsBaseCommandController.h"
+@@ -2566,6 +2567,12 @@
+     }
+   }
+ 
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasDocumentStartScripts()) &&
++      mInnerWindow && !thisChrome) {
++    mozilla::foxtrace::FoxTraceChild::RunDocumentStartScripts(
++        mInnerWindow, aDocument);
++  }
++
+   // We no longer need the old inner window.  Start its destruction if
+   // its not being reused and clear our reference.
+   if (doomCurrentInner) {

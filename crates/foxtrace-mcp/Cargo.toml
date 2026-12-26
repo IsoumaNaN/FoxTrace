@@ -1,0 +1,28 @@
+[package]
+name = "foxtrace-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+foxtrace-backend = { path = "../foxtrace-backend" }
+foxtrace-proto = { path = "../foxtrace-proto" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum = "0.8.9"
+flate2 = "1.1.11"
+foxtrace-artifact-receiver = { path = "../foxtrace-artifact-receiver" }
+foxtrace-broker = { path = "../foxtrace-broker" }
+hex.workspace = true
+sha2.workspace = true
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }
+wat = "1.264.0"

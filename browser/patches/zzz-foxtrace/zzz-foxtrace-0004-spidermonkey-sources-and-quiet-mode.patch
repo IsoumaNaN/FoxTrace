@@ -1,0 +1,399 @@
+diff --git a/js/src/frontend/BytecodeCompiler.cpp b/js/src/frontend/BytecodeCompiler.cpp
+--- a/js/src/frontend/BytecodeCompiler.cpp
++++ b/js/src/frontend/BytecodeCompiler.cpp
+@@ -23,6 +23,10 @@
+ #include "js/AllocPolicy.h"        // js::SystemAllocPolicy, ReportOutOfMemory
+ #include "js/CharacterEncoding.h"  // JS_EncodeStringToUTF8
+ #include "js/ColumnNumber.h"       // JS::ColumnNumberOneOrigin
++#include <type_traits>
++
++#include "foxtrace/FoxTracePolicy.h"
++#include "js/Vector.h"
+ #include "js/EnvironmentChain.h"   // JS::SupportUnscopables
+ #include "js/ErrorReport.h"        // JS_ReportErrorASCII
+ #include "js/experimental/CompileScript.h"  // JS::CompileGlobalScriptToStencil, JS::CompileModuleScriptToStencil
+@@ -63,6 +67,75 @@
+ using JS::ReadOnlyCompileOptions;
+ using JS::SourceText;
+ 
++namespace {
++
++template <typename Unit>
++void FoxTraceCaptureCompiledSource(const char* aOriginKind,
++                                   const JS::ReadOnlyCompileOptions& aOptions,
++                                   const JS::SourceText<Unit>& aSrcBuf) {
++  if (!FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Runtime))) {
++    return;
++  }
++  const uint32_t len = aSrcBuf.length();
++  const char* url =
++      aOptions.filename() ? aOptions.filename().c_str() : "<inline>";
++  if constexpr (std::is_same_v<Unit, mozilla::Utf8Unit>) {
++    mozilla::foxtrace::NotifyJsScriptCompiled(
++        aOriginKind, url, reinterpret_cast<const uint8_t*>(aSrcBuf.get()),
++        static_cast<size_t>(len));
++  } else {
++    // Bounded fallible UTF-16 -> UTF-8 transcoding (cap 8 MiB, OOM-safe).
++    constexpr size_t kMaxUtf8Bytes = 8u * 1024u * 1024u;
++    js::Vector<uint8_t, 0, js::SystemAllocPolicy> utf8;
++    const size_t reserveHint =
++        static_cast<size_t>(len) < kMaxUtf8Bytes ? static_cast<size_t>(len)
++                                                 : kMaxUtf8Bytes;
++    if (!utf8.reserve(reserveHint)) {
++      return;
++    }
++    const char16_t* chars = aSrcBuf.get();
++    for (uint32_t i = 0; i < len && utf8.length() + 4u <= kMaxUtf8Bytes; ++i) {
++      uint32_t cp = static_cast<uint32_t>(chars[i]);
++      if (cp >= 0xD800u && cp <= 0xDBFFu && (i + 1u) < len) {
++        const uint32_t lo = static_cast<uint32_t>(chars[i + 1u]);
++        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
++          cp = 0x10000u + (((cp - 0xD800u) << 10u) | (lo - 0xDC00u));
++          ++i;
++        }
++      }
++      if (cp < 0x80u) {
++        if (!utf8.append(static_cast<uint8_t>(cp))) {
++          return;
++        }
++      } else if (cp < 0x800u) {
++        if (!utf8.append(static_cast<uint8_t>(0xC0u | (cp >> 6u))) ||
++            !utf8.append(static_cast<uint8_t>(0x80u | (cp & 0x3Fu)))) {
++          return;
++        }
++      } else if (cp < 0x10000u) {
++        if (!utf8.append(static_cast<uint8_t>(0xE0u | (cp >> 12u))) ||
++            !utf8.append(static_cast<uint8_t>(0x80u | ((cp >> 6u) & 0x3Fu))) ||
++            !utf8.append(static_cast<uint8_t>(0x80u | (cp & 0x3Fu)))) {
++          return;
++        }
++      } else {
++        if (!utf8.append(static_cast<uint8_t>(0xF0u | (cp >> 18u))) ||
++            !utf8.append(static_cast<uint8_t>(0x80u | ((cp >> 12u) & 0x3Fu))) ||
++            !utf8.append(static_cast<uint8_t>(0x80u | ((cp >> 6u) & 0x3Fu))) ||
++            !utf8.append(static_cast<uint8_t>(0x80u | (cp & 0x3Fu)))) {
++          return;
++        }
++      }
++    }
++    mozilla::foxtrace::NotifyJsScriptCompiled(aOriginKind, url, utf8.begin(),
++                                              utf8.length());
++  }
++}
++
++}  // namespace
++
++
+ // RAII class to check the frontend reports an exception when it fails to
+ // compile a script.
+ class MOZ_RAII AutoAssertReportedException {
+@@ -499,6 +572,7 @@
+     JSContext* cx, FrontendContext* fc,
+     const JS::ReadOnlyCompileOptions& options, JS::SourceText<Unit>& srcBuf,
+     ScopeKind scopeKind, ExtraBindingInfoVector* maybeExtraBindings) {
++  FoxTraceCaptureCompiledSource("script", options, srcBuf);
+   Rooted<CompilationInput> input(cx, CompilationInput(options));
+   Rooted<CompilationGCOutput> gcOutput(cx);
+   NoScopeBindingCache scopeCache;
+@@ -681,6 +755,7 @@
+     JSContext* cx, const JS::ReadOnlyCompileOptions& options,
+     SourceText<Unit>& srcBuf, JS::Handle<js::Scope*> enclosingScope,
+     JS::Handle<JSObject*> enclosingEnv) {
++  FoxTraceCaptureCompiledSource("eval", options, srcBuf);
+   JS::Rooted<JSScript*> script(cx);
+   {
+     AutoReportFrontendContext fc(cx);
+@@ -1287,6 +1362,7 @@
+     const JS::ReadOnlyCompileOptions& optionsInput, SourceText<Unit>& srcBuf) {
+   AutoAssertReportedException assertException(cx, fc);
+ 
++  FoxTraceCaptureCompiledSource("module", optionsInput, srcBuf);
+   CompileOptions options(cx, optionsInput);
+   options.setModule();
+ 
+@@ -1669,6 +1745,7 @@
+     JS::SourceText<char16_t>& srcBuf, const Maybe<uint32_t>& parameterListEnd,
+     FunctionSyntaxKind syntaxKind, GeneratorKind generatorKind,
+     FunctionAsyncKind asyncKind, JS::Handle<Scope*> enclosingScope = nullptr) {
++  FoxTraceCaptureCompiledSource("function_ctor", options, srcBuf);
+   JS::Rooted<JSFunction*> fun(cx);
+   {
+     AutoReportFrontendContext fc(cx);
+diff --git a/js/src/wasm/WasmCompile.cpp b/js/src/wasm/WasmCompile.cpp
+--- a/js/src/wasm/WasmCompile.cpp
++++ b/js/src/wasm/WasmCompile.cpp
+@@ -18,6 +18,8 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++
++#include "foxtrace/FoxTracePolicy.h"
+ 
+ #include "js/Conversions.h"
+ #include "js/Equality.h"
+@@ -985,6 +987,32 @@
+   }
+ 
+   const BytecodeSource& bytecodeSource = bytecode.source();
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Wasm))) {
++    const char* wasmUrl = args.scriptedCaller.source
++                              ? args.scriptedCaller.source.get()
++                              : "<wasm>";
++    if (!bytecodeSource.hasCodeSection()) {
++      const BytecodeSpan env = bytecodeSource.envSpan();
++      mozilla::foxtrace::NotifyWasmModuleCompiled(
++          wasmUrl, env.data(), env.size());
++    } else {
++      const BytecodeSpan env = bytecodeSource.envSpan();
++      const BytecodeSpan code = bytecodeSource.codeSpan();
++      const BytecodeSpan tail = bytecodeSource.tailSpan();
++      const size_t total = env.size() + code.size() + tail.size();
++      if (total <= mozilla::foxtrace::kMaxArtifactBytes) {
++        js::Vector<uint8_t, 0, js::SystemAllocPolicy> raw;
++        if (raw.reserve(total) &&
++            raw.append(env.data(), env.size()) &&
++            raw.append(code.data(), code.size()) &&
++            raw.append(tail.data(), tail.size())) {
++          mozilla::foxtrace::NotifyWasmModuleCompiled(
++              wasmUrl, raw.begin(), raw.length());
++        }
++      }
++    }
++  }
+   Decoder envDecoder(bytecodeSource.envSpan(), bytecodeSource.envRange().start,
+                      error, warnings);
+   if (!DecodeModuleEnvironment(envDecoder, moduleMeta->codeMeta.get(),
+@@ -1275,6 +1303,24 @@
+     MOZ_RELEASE_ASSERT(d.done());
+   }
+ 
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Wasm))) {
++    const size_t total = envBytes.length() + codeBytes.length() +
++                         tailBytes.length();
++    if (total <= mozilla::foxtrace::kMaxArtifactBytes) {
++      js::Vector<uint8_t, 0, js::SystemAllocPolicy> raw;
++      if (raw.reserve(total) &&
++          raw.append(envBytes.begin(), envBytes.length()) &&
++          raw.append(codeBytes.begin(), codeBytes.length()) &&
++          raw.append(tailBytes.begin(), tailBytes.length())) {
++        const char* wasmUrl = args.scriptedCaller.source
++                                  ? args.scriptedCaller.source.get()
++                                  : "<wasm-stream>";
++        mozilla::foxtrace::NotifyWasmModuleCompiled(
++            wasmUrl, raw.begin(), raw.length());
++      }
++    }
++  }
+   BytecodeBuffer bytecodeBuffer(&envBytes, &codeBytes, &tailBytes);
+   return mg.finishModule(BytecodeBufferOrSource(std::move(bytecodeBuffer)),
+                          *moduleMeta, streamEnd.completeTier2Listener);
+diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
+--- a/js/src/vm/Interpreter.cpp
++++ b/js/src/vm/Interpreter.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <string.h>
+ 
++#include "foxtrace/FoxTracePolicy.h"
+ #include "jsapi.h"
+ 
+ #include "builtin/Array.h"
+@@ -4073,7 +4074,8 @@
+     END_CASE(Instanceof)
+ 
+     CASE(Debugger) {
+-      if (!DebugAPI::onDebuggerStatement(cx, REGS.fp())) {
++      if (!mozilla::foxtrace::IsQuietModeActive() &&
++          !DebugAPI::onDebuggerStatement(cx, REGS.fp())) {
+         goto error;
+       }
+     }
+diff --git a/js/src/jit/VMFunctions.cpp b/js/src/jit/VMFunctions.cpp
+--- a/js/src/jit/VMFunctions.cpp
++++ b/js/src/jit/VMFunctions.cpp
+@@ -3,6 +3,8 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "jit/VMFunctions.h"
++
++#include "foxtrace/FoxTracePolicy.h"
+ 
+ #include "mozilla/FloatingPoint.h"
+ 
+@@ -1322,11 +1324,17 @@
+ }
+ 
+ bool OnDebuggerStatement(JSContext* cx, BaselineFrame* frame) {
++  if (mozilla::foxtrace::IsQuietModeActive()) {
++    return true;
++  }
+   return DebugAPI::onDebuggerStatement(cx, frame);
+ }
+ 
+ bool GlobalHasLiveOnDebuggerStatement(JSContext* cx) {
+   AutoUnsafeCallWithABI unsafe;
++  if (mozilla::foxtrace::IsQuietModeActive()) {
++    return false;
++  }
+   return cx->realm()->isDebuggee() &&
+          DebugAPI::hasDebuggerStatementHook(cx->global());
+ }
+diff --git a/js/src/builtin/Math.cpp b/js/src/builtin/Math.cpp
+--- a/js/src/builtin/Math.cpp
++++ b/js/src/builtin/Math.cpp
+@@ -17,6 +17,7 @@
+ #include <cmath>
+ 
+ #include "fdlibm.h"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "jsapi.h"
+ #include "jstypes.h"
+ 
+@@ -267,6 +268,12 @@
+ }
+ 
+ static bool math_cos(JSContext* cx, unsigned argc, Value* vp) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Runtime, 1800u>()))) {
++    mozilla::foxtrace::NotifyJsRuntimeSite(
++        mozilla::foxtrace::EventCategory::Runtime,
++        mozilla::foxtrace::EventType::ApiCall, 1800u, "Math.cos");
++  }
+   CallArgs args = CallArgsFromVp(argc, vp);
+   if (UseFdlibmForSinCosTan(args)) {
+     return math_function<math_cos_fdlibm_impl>(cx, args);
+@@ -280,6 +287,12 @@
+ }
+ 
+ static bool math_exp(JSContext* cx, unsigned argc, Value* vp) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Runtime, 1801u>()))) {
++    mozilla::foxtrace::NotifyJsRuntimeSite(
++        mozilla::foxtrace::EventCategory::Runtime,
++        mozilla::foxtrace::EventType::ApiCall, 1801u, "Math.exp");
++  }
+   CallArgs args = CallArgsFromVp(argc, vp);
+   return math_function<math_exp_impl>(cx, args);
+ }
+@@ -667,6 +680,12 @@
+ }
+ 
+ static bool math_sin(JSContext* cx, unsigned argc, Value* vp) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Runtime, 1802u>()))) {
++    mozilla::foxtrace::NotifyJsRuntimeSite(
++        mozilla::foxtrace::EventCategory::Runtime,
++        mozilla::foxtrace::EventType::ApiCall, 1802u, "Math.sin");
++  }
+   CallArgs args = CallArgsFromVp(argc, vp);
+   if (UseFdlibmForSinCosTan(args)) {
+     return math_function<math_sin_fdlibm_impl>(cx, args);
+@@ -701,6 +720,12 @@
+ }
+ 
+ static bool math_tan(JSContext* cx, unsigned argc, Value* vp) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Runtime, 1803u>()))) {
++    mozilla::foxtrace::NotifyJsRuntimeSite(
++        mozilla::foxtrace::EventCategory::Runtime,
++        mozilla::foxtrace::EventType::ApiCall, 1803u, "Math.tan");
++  }
+   CallArgs args = CallArgsFromVp(argc, vp);
+   if (UseFdlibmForSinCosTan(args)) {
+     return math_function<math_tan_fdlibm_impl>(cx, args);
+diff --git a/js/src/builtin/Date.cpp b/js/src/builtin/Date.cpp
+--- a/js/src/builtin/Date.cpp
++++ b/js/src/builtin/Date.cpp
+@@ -14,6 +14,8 @@
+  */
+ 
+ #include "builtin/Date.h"
++
++#include "foxtrace/FoxTracePolicy.h"
+ 
+ #include "mozilla/Atomics.h"
+ #include "mozilla/Casting.h"
+@@ -2859,6 +2861,13 @@
+  * ES2025 draft rev 76814cbd5d7842c2a99d28e6e8c7833f1de5bee0
+  */
+ static bool date_getTimezoneOffset(JSContext* cx, unsigned argc, Value* vp) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Runtime, 1810u>()))) {
++    mozilla::foxtrace::NotifyJsRuntimeSite(
++        mozilla::foxtrace::EventCategory::Runtime,
++        mozilla::foxtrace::EventType::ApiCall, 1810u,
++        "Date.prototype.getTimezoneOffset");
++  }
+   CallArgs args = CallArgsFromVp(argc, vp);
+ 
+   // Steps 1-2.
+diff --git a/dom/fetch/Fetch.cpp b/dom/fetch/Fetch.cpp
+--- a/dom/fetch/Fetch.cpp
++++ b/dom/fetch/Fetch.cpp
+@@ -22,7 +22,9 @@
+ #include "mozilla/dom/Document.h"
+ #include "mozilla/dom/Exceptions.h"
+ #include "mozilla/dom/FetchDriver.h"
++#include "mozilla/dom/BrowsingContext.h"
+ #include "mozilla/dom/File.h"
++#include "mozilla/foxtrace/FoxTraceChild.h"
+ #include "mozilla/dom/FormData.h"
+ #include "mozilla/dom/Headers.h"
+ #include "mozilla/dom/MimeType.h"
+@@ -507,6 +509,17 @@
+   }
+ 
+   SafeRefPtr<InternalRequest> internalRequest = request->GetInternalRequest();
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Network))) {
++    uint64_t frameId = 0;
++    if (nsCOMPtr<nsPIDOMWindowInner> win = do_QueryInterface(aGlobal)) {
++      if (BrowsingContext* bc = win->GetBrowsingContext()) {
++        frameId = bc->Id();
++      }
++    }
++    mozilla::foxtrace::FoxTraceChild::CaptureRequestInitiatorStack(
++        cx, 0, frameId, 0);
++  }
+ 
+   // Restore information of InterceptedHttpChannel if they are passed with the
+   // Request. Since Request::Constructor would not copy these members.
+diff --git a/dom/xhr/XMLHttpRequestMainThread.cpp b/dom/xhr/XMLHttpRequestMainThread.cpp
+--- a/dom/xhr/XMLHttpRequestMainThread.cpp
++++ b/dom/xhr/XMLHttpRequestMainThread.cpp
+@@ -3,6 +3,10 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "XMLHttpRequestMainThread.h"
++
++#include "mozilla/dom/BrowsingContext.h"
++#include "mozilla/foxtrace/FoxTraceChild.h"
++#include "nsIChannel.h"
+ 
+ #include <algorithm>
+ #ifndef XP_WIN
+@@ -2936,6 +2940,21 @@
+ 
+   // Associate any originating stack with the channel.
+   NotifyNetworkMonitorAlternateStack(mChannel, std::move(mOriginStack));
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Network))) {
++    uint64_t chanId = 0;
++    if (nsCOMPtr<nsIIdentChannel> ident = do_QueryInterface(mChannel)) {
++      (void)ident->GetChannelId(&chanId);
++    }
++    uint64_t frameId = 0;
++    if (nsCOMPtr<nsILoadInfo> li = mChannel->LoadInfo()) {
++      (void)li->GetBrowsingContextID(&frameId);
++    }
++    if (JSContext* cx = nsContentUtils::GetCurrentJSContext()) {
++      mozilla::foxtrace::FoxTraceChild::CaptureRequestInitiatorStack(
++          cx, chanId, frameId, 0);
++    }
++  }
+ 
+   // Start reading from the channel
+   rv = mChannel->AsyncOpen(listener);

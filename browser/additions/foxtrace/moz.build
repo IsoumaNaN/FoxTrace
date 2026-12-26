@@ -1,0 +1,55 @@
+# -*- Mode: python; indent-tabs-mode: nil; tab-width: 40 -*-
+# vim: set filetype=python:
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at http://mozilla.org/MPL/2.0/.
+
+with Files("**"):
+    BUG_COMPONENT = ("Core", "General")
+
+EXPORTS.foxtrace += [
+    "common/FoxTraceEvent.h",
+    "common/FoxTracePolicy.h",
+    "common/FoxTraceRecording.h",
+    "common/FoxTraceRing.h",
+    "common/FoxTraceSha256.h",
+    "parent/FoxTraceControlServer.h",
+    "parent/FoxTracePipeClient.h",
+]
+
+EXPORTS.mozilla.foxtrace += [
+    "child/FoxTraceChild.h",
+    "parent/FoxTraceNecko.h",
+    "parent/FoxTraceParent.h",
+]
+
+IPDL_SOURCES += [
+    "PFoxTrace.ipdl",
+]
+
+UNIFIED_SOURCES += [
+    "child/FoxTraceChild.cpp",
+    "parent/FoxTraceNecko.cpp",
+    "parent/FoxTraceParent.cpp",
+]
+
+# Keep translation units that include <windows.h> out of UNIFIED_SOURCES so
+# Win32 macros never leak into Gecko unified builds.
+SOURCES += [
+    "common/FoxTracePolicy.cpp",
+    "parent/FoxTraceControlServer.cpp",
+    "parent/FoxTracePipeClient.cpp",
+]
+
+LOCAL_INCLUDES += [
+    "/camoucfg",
+    "/dom/ipc",
+    "/foxtrace",
+    "/foxtrace/child",
+    "/foxtrace/common",
+    "/foxtrace/parent",
+]
+
+include("/ipc/chromium/chromium-config.mozbuild")
+
+FINAL_LIBRARY = "xul"

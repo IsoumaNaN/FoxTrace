@@ -1,0 +1,200 @@
+diff --git a/dom/fetch/FetchDriver.h b/dom/fetch/FetchDriver.h
+--- a/dom/fetch/FetchDriver.h
++++ b/dom/fetch/FetchDriver.h
+@@ -138,6 +138,16 @@
+     mOriginStack = std::move(aOriginStack);
+   }
+ 
++  void SetFoxTraceInitiator(const nsACString& aSummary,
++                            const nsACString& aFramesJson,
++                            uint64_t aInvocationId,
++                            uint64_t aFrameId) {
++    mFoxTraceStackSummary = aSummary;
++    mFoxTraceStackJson = aFramesJson;
++    mFoxTraceInvocationId = aInvocationId;
++    mFoxTraceFrameId = aFrameId;
++  }
++
+   UniquePtr<PerformanceTimingData> GetPerformanceTimingData(
+       nsAString& aInitiatorType, nsAString& aEntryName);
+ 
+@@ -189,6 +199,10 @@
+   SRIMetadata mSRIMetadata;
+   nsCString mWorkerScript;
+   UniquePtr<SerializedStackHolder> mOriginStack;
++  nsCString mFoxTraceStackSummary;
++  nsCString mFoxTraceStackJson;
++  uint64_t mFoxTraceInvocationId = 0;
++  uint64_t mFoxTraceFrameId = 0;
+ 
+   // This is written once in OnStartRequest on the main thread and then
+   // written/read in OnDataAvailable() on any thread.  Necko guarantees
+diff --git a/dom/fetch/Fetch.cpp b/dom/fetch/Fetch.cpp
+--- a/dom/fetch/Fetch.cpp
++++ b/dom/fetch/Fetch.cpp
+@@ -401,8 +401,22 @@
+   nsCOMPtr<nsICSPEventListener> mCSPEventListener;
+   SafeRefPtr<InternalRequest> mRequest;
+   UniquePtr<SerializedStackHolder> mOriginStack;
++  nsCString mFoxTraceStackSummary;
++  nsCString mFoxTraceStackJson;
++  uint64_t mFoxTraceInvocationId = 0;
++  uint64_t mFoxTraceFrameId = 0;
+ 
+  public:
++  void SetFoxTraceInitiator(const nsACString& aSummary,
++                            const nsACString& aFramesJson,
++                            uint64_t aInvocationId,
++                            uint64_t aFrameId) {
++    mFoxTraceStackSummary = aSummary;
++    mFoxTraceStackJson = aFramesJson;
++    mFoxTraceInvocationId = aInvocationId;
++    mFoxTraceFrameId = aFrameId;
++  }
++
+   MainThreadFetchRunnable(WorkerFetchResolver* aResolver,
+                           const ClientInfo& aClientInfo,
+                           const Maybe<ServiceWorkerDescriptor>& aController,
+@@ -464,6 +478,11 @@
+     }
+ 
+     fetch->SetOriginStack(std::move(mOriginStack));
++    if (!mFoxTraceStackSummary.IsEmpty()) {
++      fetch->SetFoxTraceInitiator(
++          mFoxTraceStackSummary, mFoxTraceStackJson,
++          mFoxTraceInvocationId, mFoxTraceFrameId);
++    }
+ 
+     RefPtr<AbortSignalImpl> signalImpl =
+         mResolver->GetAbortSignalForMainThread();
+@@ -509,16 +528,19 @@
+   }
+ 
+   SafeRefPtr<InternalRequest> internalRequest = request->GetInternalRequest();
++  std::string ftStackSummary;
++  std::string ftStackJson;
++  uint64_t ftInvocationId = 0;
++  uint64_t ftFrameId = 0;
+   if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
+           mozilla::foxtrace::EventCategory::Network))) {
+-    uint64_t frameId = 0;
+     if (nsCOMPtr<nsPIDOMWindowInner> win = do_QueryInterface(aGlobal)) {
+       if (BrowsingContext* bc = win->GetBrowsingContext()) {
+-        frameId = bc->Id();
+-      }
+-    }
+-    mozilla::foxtrace::FoxTraceChild::CaptureRequestInitiatorStack(
+-        cx, 0, frameId, 0);
++        ftFrameId = bc->Id();
++      }
++    }
++    (void)mozilla::foxtrace::FoxTraceChild::CaptureJsStackSnapshot(
++        cx, ftStackSummary, ftStackJson, ftInvocationId);
+   }
+ 
+   // Restore information of InterceptedHttpChannel if they are passed with the
+@@ -629,6 +651,12 @@
+     if (associatedBc > 0) {
+       fetch->SetAssociatedBrowsingContextID(associatedBc);
+     }
++    if (!ftStackSummary.empty()) {
++      fetch->SetFoxTraceInitiator(
++          nsDependentCString(ftStackSummary.data(), ftStackSummary.size()),
++          nsDependentCString(ftStackJson.data(), ftStackJson.size()),
++          ftInvocationId, ftFrameId);
++    }
+     fetch->SetDocument(doc);
+     resolver->SetLoadGroup(loadGroup);
+     aRv = fetch->Fetch(signalImpl, resolver);
+@@ -752,6 +780,10 @@
+       ipcArgs.associatedBrowsingContextID() = bc->Id();
+     /* <-- Playwright */
+ 
++    if (!ftStackSummary.empty()) {
++      mozilla::foxtrace::FoxTraceChild::EmitCapturedRequestInitiatorStack(
++          0, ftFrameId, 0, ftInvocationId, ftStackSummary, ftStackJson);
++    }
+     actor->DoFetchOp(ipcArgs);
+ 
+     return p.forget();
+@@ -840,6 +872,11 @@
+ 
+       ipcArgs.isWorkerRequest() = true;
+ 
++      if (!ftStackSummary.empty()) {
++        mozilla::foxtrace::FoxTraceChild::EmitCapturedRequestInitiatorStack(
++            0, worker->AssociatedBrowsingContextID(), 0, ftInvocationId,
++            ftStackSummary, ftStackJson);
++      }
+       actor->DoFetchOp(ipcArgs);
+ 
+       return p.forget();
+@@ -870,6 +907,12 @@
+         resolver, clientInfo.ref(), worker->GlobalScope()->GetController(),
+         worker->CSPEventListener(), std::move(internalRequest),
+         std::move(stack));
++    if (!ftStackSummary.empty()) {
++      run->SetFoxTraceInitiator(
++          nsDependentCString(ftStackSummary.data(), ftStackSummary.size()),
++          nsDependentCString(ftStackJson.data(), ftStackJson.size()),
++          ftInvocationId, worker->AssociatedBrowsingContextID());
++    }
+     worker->DispatchToMainThread(run.forget());
+   }
+ 
+diff --git a/dom/fetch/FetchDriver.cpp b/dom/fetch/FetchDriver.cpp
+--- a/dom/fetch/FetchDriver.cpp
++++ b/dom/fetch/FetchDriver.cpp
+@@ -29,6 +29,7 @@
+ #include "mozilla/dom/ServiceWorkerInterceptController.h"
+ #include "mozilla/dom/UserActivation.h"
+ #include "mozilla/dom/WorkerCommon.h"
++#include "mozilla/foxtrace/FoxTraceChild.h"
+ #include "mozilla/ipc/PBackgroundSharedTypes.h"
+ #include "mozilla/net/ChannelClassifierUtils.h"
+ #include "mozilla/net/ContentRange.h"
+@@ -945,6 +946,31 @@
+   if (mObserver && httpChan) {
+     mObserver->OnNotifyNetworkMonitorAlternateStack(httpChan->ChannelId());
+   }
++  if (!mFoxTraceStackSummary.IsEmpty()) {
++    uint64_t ftChanId = 0;
++    if (httpChan) {
++      ftChanId = httpChan->ChannelId();
++    } else if (nsCOMPtr<nsIIdentChannel> ftIdent =
++                   do_QueryInterface(chan)) {
++      (void)ftIdent->GetChannelId(&ftChanId);
++    }
++    uint64_t ftFrame = mFoxTraceFrameId != 0
++                           ? mFoxTraceFrameId
++                           : mAssociatedBrowsingContextID;
++    if (ftFrame == 0 && chan) {
++      if (nsCOMPtr<nsILoadInfo> li = chan->LoadInfo()) {
++        (void)li->GetBrowsingContextID(&ftFrame);
++      }
++    }
++    mozilla::foxtrace::FoxTraceChild::EmitCapturedRequestInitiatorStack(
++        ftChanId, ftFrame, 0, mFoxTraceInvocationId,
++        std::string_view(mFoxTraceStackSummary.BeginReading(),
++                         mFoxTraceStackSummary.Length()),
++        std::string_view(mFoxTraceStackJson.BeginReading(),
++                         mFoxTraceStackJson.Length()));
++    mFoxTraceStackSummary.Truncate();
++    mFoxTraceStackJson.Truncate();
++  }
+ 
+   // Should set a Content-Range header for blob scheme, and also slice the
+   // blob appropriately, so we process the Range header here for later use.
+diff --git a/toolkit/xre/nsAppRunner.cpp b/toolkit/xre/nsAppRunner.cpp
+--- a/toolkit/xre/nsAppRunner.cpp
++++ b/toolkit/xre/nsAppRunner.cpp
+@@ -6524,6 +6524,9 @@
+     }
+   }
+ 
++  mozilla::foxtrace::FoxTraceParentService::Get()
++      .ShutdownAndFlushAll(3000);
++
+   return rv;
+ }
+ 

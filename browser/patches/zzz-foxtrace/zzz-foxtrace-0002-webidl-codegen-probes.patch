@@ -1,0 +1,376 @@
+diff --git a/dom/bindings/Codegen.py b/dom/bindings/Codegen.py
+--- a/dom/bindings/Codegen.py
++++ b/dom/bindings/Codegen.py
+@@ -5,6 +5,7 @@
+ # Common codegen classes.
+ 
+ import functools
++import json
+ import math
+ from operator import attrgetter
+ import os
+@@ -51,6 +52,64 @@
+ MAY_RESOLVE_HOOK_NAME = "_mayResolve"
+ NEW_ENUMERATE_HOOK_NAME = "_newEnumerate"
+ INSTANCE_RESERVED_SLOTS = 1
++
++
++@functools.lru_cache(maxsize=1)
++def _loadFoxTraceAllowlist():
++    """Load curated 90-interface WebIDL allowlist into deterministic site IDs."""
++    allowlist_path = os.path.normpath(
++        os.path.join(
++            os.path.dirname(__file__),
++            "..",
++            "..",
++            "foxtrace",
++            "codegen",
++            "fingerprint_allowlist.json",
++        )
++    )
++    entries = {}
++    interfaces = set()
++    if not os.path.exists(allowlist_path):
++        return (entries, interfaces)
++    with open(allowlist_path, "r", encoding="utf-8") as fh:
++        data = json.load(fh)
++    max_site_id = int(data.get("max_webidl_site_id", 1499))
++    next_site_id = 1
++    for item in data.get("interfaces", []):
++        iface = item["interface"]
++        category = item["category"]
++        interfaces.add(iface)
++        for m in item.get("methods", []):
++            if next_site_id > max_site_id:
++                raise RuntimeError("FoxTrace WebIDL allowlist exceeds max_webidl_site_id")
++            entries[(iface, m, "method")] = (
++                category,
++                "ApiCall",
++                next_site_id,
++                f"{iface}.{m}",
++            )
++            next_site_id += 1
++        for a in item.get("attributes", []):
++            if next_site_id > max_site_id:
++                raise RuntimeError("FoxTrace WebIDL allowlist exceeds max_webidl_site_id")
++            entries[(iface, a, "attr")] = (
++                category,
++                "PropertyRead",
++                next_site_id,
++                f"{iface}.{a}",
++            )
++            next_site_id += 1
++    return (entries, interfaces)
++
++
++def _lookupFoxTraceSite(interfaceName, memberName, isGetter):
++    entries, _ = _loadFoxTraceAllowlist()
++    return entries.get((interfaceName, memberName, "attr" if isGetter else "method"))
++
++
++def _isFoxTraceInterface(interfaceName):
++    _, interfaces = _loadFoxTraceAllowlist()
++    return interfaceName in interfaces
+ 
+ # If you have to change this list (which you shouldn't!), make sure it
+ # continues to match the list in test_Object.prototype_props.html
+@@ -9618,6 +9677,37 @@
+                 code += workerCode
+ 
+             cgThings.append(CGGeneric(code))
++
++        if not setter and not isConstructor:
++            ftSite = _lookupFoxTraceSite(
++                descriptor.interface.identifier.name,
++                idlNode.identifier.name,
++                getter,
++            )
++            if ftSite is not None:
++                ftCat, ftType, ftSiteId, ftOpName = ftSite
++                cgThings.append(
++                    CGGeneric(
++                        fill(
++                            """
++                            if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++                                mozilla::foxtrace::EventCategory::${ftCat},
++                                ${ftSiteId}u>()))) {
++                              mozilla::foxtrace::RecordWebIdlSite(
++                                  cx,
++                                  mozilla::foxtrace::EventCategory::${ftCat},
++                                  mozilla::foxtrace::EventType::${ftType},
++                                  ${ftSiteId}u,
++                                  "${ftOpName}");
++                            }
++                            """,
++                            ftCat=ftCat,
++                            ftType=ftType,
++                            ftSiteId=ftSiteId,
++                            ftOpName=ftOpName,
++                        )
++                    )
++                )
+ 
+         self.cgRoot = CGList(cgThings)
+ 
+@@ -19367,6 +19457,8 @@
+             or d.interface.isAsyncIterable()
+             for d in descriptors
+         )
++        if any(_isFoxTraceInterface(d.interface.identifier.name) for d in descriptors):
++            bindingHeaders["foxtrace/FoxTracePolicy.h"] = True
+ 
+         def memberNeedsSubjectPrincipal(d, m):
+             if m.isAttr():
+diff --git a/dom/html/HTMLCanvasElement.cpp b/dom/html/HTMLCanvasElement.cpp
+--- a/dom/html/HTMLCanvasElement.cpp
++++ b/dom/html/HTMLCanvasElement.cpp
+@@ -17,6 +17,7 @@
+ #include "mozilla/Base64.h"
+ #include "mozilla/BasePrincipal.h"
+ #include "mozilla/EventDispatcher.h"
++#include "mozilla/foxtrace/FoxTraceChild.h"
+ #include "mozilla/MouseEvents.h"
+ #include "mozilla/Preferences.h"
+ #include "mozilla/PresShell.h"
+@@ -830,6 +831,46 @@
+     return;
+   }
+ 
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Canvas))) {
++    if (RefPtr<mozilla::foxtrace::FoxTraceChild> ft =
++            mozilla::foxtrace::FoxTraceChild::GetSingleton()) {
++      uint64_t artId = 0;
++      if (mozilla::foxtrace::ShouldCaptureCanvasImages()) {
++        NS_ConvertUTF16toUTF8 utf8Url(dataURL);
++        nsAutoCString decodedBytes;
++        const int32_t b64Pos = utf8Url.Find(";base64,"_ns);
++        if (b64Pos != kNotFound &&
++            NS_SUCCEEDED(mozilla::Base64Decode(
++                Substring(utf8Url, static_cast<uint32_t>(b64Pos + 8)),
++                decodedBytes)) &&
++            !decodedBytes.IsEmpty()) {
++          artId = ft->SubmitCanvasDataUrl(
++              0, Width(), Height(),
++              std::string_view(decodedBytes.BeginReading(),
++                               decodedBytes.Length()));
++        } else {
++          artId = ft->SubmitCanvasDataUrl(
++              0, Width(), Height(),
++              std::string_view(utf8Url.BeginReading(), utf8Url.Length()));
++        }
++      }
++      if (artId != 0 ||
++          mozilla::foxtrace::ShouldRecordSite<
++              mozilla::foxtrace::EventCategory::Canvas, 1500u>()) {
++        mozilla::foxtrace::EventRecord rec{};
++        rec.header.category = static_cast<uint16_t>(
++            mozilla::foxtrace::EventCategory::Canvas);
++        rec.header.event_type = static_cast<uint16_t>(
++            mozilla::foxtrace::EventType::ApiCall);
++        rec.header.site_id = 1500u;
++        rec.header.artifact_id = artId;
++        mozilla::foxtrace::SetInlineUtf8(rec, "HTMLCanvasElement.toDataURL");
++        ft->EmitEvent(rec);
++      }
++    }
++  }
++
+   aDataURL = std::move(dataURL);
+ }
+ 
+diff --git a/dom/canvas/CanvasRenderingContext2D.cpp b/dom/canvas/CanvasRenderingContext2D.cpp
+--- a/dom/canvas/CanvasRenderingContext2D.cpp
++++ b/dom/canvas/CanvasRenderingContext2D.cpp
+@@ -9,6 +9,7 @@
+ 
+ #include "CanvasImageCache.h"
+ #include "CanvasUtils.h"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "GeckoBindings.h"
+ #include "ImageEncoder.h"
+ #include "ImageRegion.h"
+@@ -4771,6 +4772,13 @@
+     }
+   }
+   mFillTextCalls++;
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Canvas, 1501u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        nullptr, mozilla::foxtrace::EventCategory::Canvas,
++        mozilla::foxtrace::EventType::ApiCall, 1501u,
++        "CanvasRenderingContext2D.fillText");
++  }
+ 
+   DebugOnly<UniquePtr<TextMetrics>> metrics = DrawOrMeasureText(
+       aText, aX, aY, aMaxWidth, TextDrawOperation::FILL, aError);
+@@ -4790,6 +4798,13 @@
+ 
+ UniquePtr<TextMetrics> CanvasRenderingContext2D::MeasureText(
+     const nsAString& aRawText, ErrorResult& aError) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Canvas, 1502u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        nullptr, mozilla::foxtrace::EventCategory::Canvas,
++        mozilla::foxtrace::EventType::ApiCall, 1502u,
++        "CanvasRenderingContext2D.measureText");
++  }
+   Optional<double> maxWidth;
+   return DrawOrMeasureText(aRawText, 0, 0, maxWidth, TextDrawOperation::MEASURE,
+                            aError);
+@@ -6746,6 +6761,13 @@
+     aError.Throw(NS_ERROR_DOM_INDEX_SIZE_ERR);
+     return nullptr;
+   }
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::Canvas, 1503u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        aCx, mozilla::foxtrace::EventCategory::Canvas,
++        mozilla::foxtrace::EventType::ApiCall, 1503u,
++        "CanvasRenderingContext2D.getImageData");
++  }
+ 
+   // Handle negative width and height by flipping the rectangle over in the
+   // relevant direction.
+diff --git a/dom/canvas/ClientWebGLContext.cpp b/dom/canvas/ClientWebGLContext.cpp
+--- a/dom/canvas/ClientWebGLContext.cpp
++++ b/dom/canvas/ClientWebGLContext.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "ClientWebGLContext.h"
+ #include "MaskConfig.hpp"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "WebGLParamsManager.h"
+ #include "mozilla/dom/WorkerPrivate.h"
+ #include "nsPIDOMWindow.h"
+@@ -2196,6 +2197,13 @@
+                                       JS::MutableHandle<JS::Value> retval,
+                                       ErrorResult& rv, const bool debug) {
+   const FuncScope funcScope(*this, "getParameter");
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::WebGl, 1510u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        cx, mozilla::foxtrace::EventCategory::WebGl,
++        mozilla::foxtrace::EventType::ApiCall, 1510u,
++        "WebGL.getParameter");
++  }
+   retval.setNull();
+   RefPtr<webgl::NotLostData> notLost(mNotLost);
+   if (!notLost) {
+@@ -6693,6 +6701,13 @@
+ void ClientWebGLContext::GetSupportedExtensions(
+     dom::Nullable<nsTArray<nsString>>& retval,
+     const dom::CallerType callerType) const {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::WebGl, 1511u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        nullptr, mozilla::foxtrace::EventCategory::WebGl,
++        mozilla::foxtrace::EventType::ApiCall, 1511u,
++        "WebGL.getSupportedExtensions");
++  }
+   retval.SetNull();
+   RefPtr<webgl::NotLostData> notLost(mNotLost);
+   if (!notLost) {
+diff --git a/dom/media/webaudio/AudioContext.cpp b/dom/media/webaudio/AudioContext.cpp
+--- a/dom/media/webaudio/AudioContext.cpp
++++ b/dom/media/webaudio/AudioContext.cpp
+@@ -5,6 +5,7 @@
+ #include "AudioContext.h"
+ 
+ #include "MaskConfig.hpp"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "AudioBuffer.h"
+ #include "AudioBufferSourceNode.h"
+ #include "AudioChannelService.h"
+@@ -1301,6 +1302,13 @@
+ }
+ 
+ already_AddRefed<Promise> AudioContext::StartRendering(ErrorResult& aRv) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::WebAudio, 1520u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        nullptr, mozilla::foxtrace::EventCategory::WebAudio,
++        mozilla::foxtrace::EventType::ApiCall, 1520u,
++        "OfflineAudioContext.startRendering");
++  }
+   MOZ_ASSERT(mIsOffline, "This should only be called on OfflineAudioContext");
+   RefPtr<Promise> promise = CreatePromise(aRv);
+   if (aRv.Failed() || promise->State() == Promise::PromiseState::Rejected) {
+diff --git a/dom/media/webaudio/AnalyserNode.cpp b/dom/media/webaudio/AnalyserNode.cpp
+--- a/dom/media/webaudio/AnalyserNode.cpp
++++ b/dom/media/webaudio/AnalyserNode.cpp
+@@ -10,6 +10,7 @@
+ #include "mozilla/Mutex.h"
+ #include "mozilla/PodOperations.h"
+ #include "mozilla/dom/AnalyserNodeBinding.h"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "nsMathUtils.h"
+ 
+ namespace mozilla {
+@@ -209,6 +210,13 @@
+ }
+ 
+ void AnalyserNode::GetFloatFrequencyData(const Float32Array& aArray) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::WebAudio, 1521u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        nullptr, mozilla::foxtrace::EventCategory::WebAudio,
++        mozilla::foxtrace::EventType::ApiCall, 1521u,
++        "AnalyserNode.getFloatFrequencyData");
++  }
+   if (!FFTAnalysis()) {
+     // Might fail to allocate memory
+     return;
+@@ -249,6 +257,13 @@
+ }
+ 
+ void AnalyserNode::GetFloatTimeDomainData(const Float32Array& aArray) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::WebAudio, 1522u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        nullptr, mozilla::foxtrace::EventCategory::WebAudio,
++        mozilla::foxtrace::EventType::ApiCall, 1522u,
++        "AnalyserNode.getFloatTimeDomainData");
++  }
+   aArray.ProcessData([&](const Span<float>& aData, JS::AutoCheckCannotGC&&) {
+     size_t length = std::min(aData.Length(), size_t(FftSize()));
+ 
+diff --git a/dom/media/webaudio/AudioBuffer.cpp b/dom/media/webaudio/AudioBuffer.cpp
+--- a/dom/media/webaudio/AudioBuffer.cpp
++++ b/dom/media/webaudio/AudioBuffer.cpp
+@@ -18,6 +18,7 @@
+ #include "mozilla/PodOperations.h"
+ #include "mozilla/dom/AudioBufferBinding.h"
+ #include "nsPrintfCString.h"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "nsTHashSet.h"
+ 
+ namespace mozilla::dom {
+@@ -312,6 +313,13 @@
+ void AudioBuffer::CopyFromChannel(const Float32Array& aDestination,
+                                   uint32_t aChannelNumber,
+                                   uint32_t aBufferOffset, ErrorResult& aRv) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::WebAudio, 1523u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        nullptr, mozilla::foxtrace::EventCategory::WebAudio,
++        mozilla::foxtrace::EventType::ApiCall, 1523u,
++        "AudioBuffer.copyFromChannel");
++  }
+   if (aChannelNumber >= NumberOfChannels()) {
+     aRv.ThrowIndexSizeError(
+         nsPrintfCString("Channel number (%u) is out of range", aChannelNumber));
+@@ -404,6 +412,13 @@
+ void AudioBuffer::GetChannelData(JSContext* aJSContext, uint32_t aChannel,
+                                  JS::MutableHandle<JSObject*> aRetval,
+                                  ErrorResult& aRv) {
++  if (FOXTRACE_UNLIKELY((mozilla::foxtrace::ShouldRecordSite<
++          mozilla::foxtrace::EventCategory::WebAudio, 1524u>()))) {
++    mozilla::foxtrace::RecordWebIdlSite(
++        aJSContext, mozilla::foxtrace::EventCategory::WebAudio,
++        mozilla::foxtrace::EventType::ApiCall, 1524u,
++        "AudioBuffer.getChannelData");
++  }
+   if (aChannel >= NumberOfChannels()) {
+     aRv.ThrowIndexSizeError(
+         nsPrintfCString("Channel number (%u) is out of range", aChannel));

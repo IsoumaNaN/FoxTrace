@@ -1,0 +1,130 @@
+[
+  {
+    "id": "cdn-cloudflare",
+    "name": "Cloudflare",
+    "category": "cdn_waf",
+    "signals": [
+      { "kind": "response_header_exists", "key": "cf-ray" },
+      { "kind": "response_header_contains", "key": "server", "value": "cloudflare" },
+      { "kind": "cookie_prefix", "key": "__cf_bm" },
+      { "kind": "cookie_prefix", "key": "cf_clearance" },
+      { "kind": "url_contains", "value": "/cdn-cgi/" }
+    ]
+  },
+  {
+    "id": "antibot-akamai",
+    "name": "Akamai Bot Manager",
+    "category": "anti_bot",
+    "signals": [
+      { "kind": "cookie_prefix", "key": "_abck" },
+      { "kind": "cookie_prefix", "key": "bm_sz" },
+      { "kind": "cookie_prefix", "key": "ak_bmsc" },
+      { "kind": "response_header_exists", "key": "x-akamai-transformed" },
+      { "kind": "response_header_contains", "key": "server", "value": "akamaighost" }
+    ]
+  },
+  {
+    "id": "cdn-cloudfront",
+    "name": "AWS CloudFront / WAF",
+    "category": "cdn_waf",
+    "signals": [
+      { "kind": "response_header_exists", "key": "x-amz-cf-id" },
+      { "kind": "response_header_exists", "key": "x-amz-cf-pop" },
+      { "kind": "cookie_prefix", "key": "aws-waf-token" },
+      { "kind": "response_header_contains", "key": "via", "value": "cloudfront" }
+    ]
+  },
+  {
+    "id": "cdn-fastly",
+    "name": "Fastly",
+    "category": "cdn_waf",
+    "signals": [
+      { "kind": "response_header_exists", "key": "x-fastly-request-id" },
+      { "kind": "response_header_contains", "key": "x-served-by", "value": "cache-" }
+    ]
+  },
+  {
+    "id": "antibot-datadome",
+    "name": "DataDome",
+    "category": "anti_bot",
+    "signals": [
+      { "kind": "response_header_exists", "key": "x-datadome" },
+      { "kind": "cookie_prefix", "key": "datadome" },
+      { "kind": "url_contains", "value": "captcha-delivery.com" },
+      { "kind": "url_contains", "value": "js.datadome.co" }
+    ]
+  },
+  {
+    "id": "antibot-human-px",
+    "name": "HUMAN / PerimeterX",
+    "category": "anti_bot",
+    "signals": [
+      { "kind": "cookie_prefix", "key": "_px3" },
+      { "kind": "cookie_prefix", "key": "_pxvid" },
+      { "kind": "cookie_prefix", "key": "_pxde" },
+      { "kind": "response_header_exists", "key": "x-px-cookie" }
+    ]
+  },
+  {
+    "id": "antibot-imperva",
+    "name": "Imperva / Incapsula",
+    "category": "anti_bot",
+    "signals": [
+      { "kind": "cookie_prefix", "key": "incap_ses_" },
+      { "kind": "cookie_prefix", "key": "visid_incap_" },
+      { "kind": "response_header_exists", "key": "x-iinfo" },
+      { "kind": "response_header_contains", "key": "x-cdn", "value": "imperva" }
+    ]
+  },
+  {
+    "id": "framework-nextjs",
+    "name": "Next.js",
+    "category": "framework",
+    "signals": [
+      { "kind": "response_header_exists", "key": "x-nextjs-cache" },
+      { "kind": "response_header_contains", "key": "x-powered-by", "value": "next.js" },
+      { "kind": "url_contains", "value": "/_next/static/" }
+    ]
+  },
+  {
+    "id": "framework-nuxt",
+    "name": "Nuxt",
+    "category": "framework",
+    "signals": [
+      { "kind": "url_contains", "value": "/_nuxt/" }
+    ]
+  },
+  {
+    "id": "server-express",
+    "name": "Express.js",
+    "category": "backend_runtime",
+    "signals": [
+      { "kind": "response_header_contains", "key": "x-powered-by", "value": "express" }
+    ]
+  },
+  {
+    "id": "server-nginx",
+    "name": "Nginx",
+    "category": "backend_runtime",
+    "signals": [
+      { "kind": "response_header_contains", "key": "server", "value": "nginx" }
+    ]
+  },
+  {
+    "id": "server-envoy",
+    "name": "Envoy Proxy",
+    "category": "backend_runtime",
+    "signals": [
+      { "kind": "response_header_contains", "key": "server", "value": "envoy" },
+      { "kind": "response_header_exists", "key": "x-envoy-upstream-service-time" }
+    ]
+  },
+  {
+    "id": "api-graphql",
+    "name": "GraphQL API",
+    "category": "api_style",
+    "signals": [
+      { "kind": "url_contains", "value": "/graphql" }
+    ]
+  }
+]

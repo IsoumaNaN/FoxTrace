@@ -1,0 +1,190 @@
+diff --git a/js/src/builtin/Date.cpp b/js/src/builtin/Date.cpp
+--- a/js/src/builtin/Date.cpp
++++ b/js/src/builtin/Date.cpp
+@@ -2303,7 +2303,19 @@
+ static bool date_now(JSContext* cx, unsigned argc, Value* vp) {
+   AutoJSMethodProfilerEntry pseudoFrame(cx, "Date", "now");
+   CallArgs args = CallArgsFromVp(argc, vp);
+-  args.rval().set(TimeValue(NowAsMillis(cx)));
++  JS::ClippedTime nowMs = NowAsMillis(cx);
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsRecordingActive())) {
++    uint8_t recBuf[12] = {};
++    const uint32_t tag = 1u;
++    const double msVal = nowMs.toDouble();
++    std::memcpy(recBuf, &tag, 4u);
++    std::memcpy(recBuf + 4u, &msVal, 8u);
++    mozilla::foxtrace::NotifyRecordingChunk(
++        mozilla::foxtrace::RecordingChunkKind::ExternalInput,
++        1u, mozilla::foxtrace::CurrentInvocationId(),
++        recBuf, sizeof(recBuf));
++  }
++  args.rval().set(TimeValue(nowMs));
+   return true;
+ }
+ 
+diff --git a/js/src/builtin/Math.cpp b/js/src/builtin/Math.cpp
+--- a/js/src/builtin/Math.cpp
++++ b/js/src/builtin/Math.cpp
+@@ -15,6 +15,7 @@
+ 
+ #include <bit>
+ #include <cmath>
++#include <cstring>
+ 
+ #include "fdlibm.h"
+ #include "foxtrace/FoxTracePolicy.h"
+@@ -619,7 +620,18 @@
+   if (js::SupportDifferentialTesting()) {
+     args.rval().setDouble(0);
+   } else {
+-    args.rval().setDoubleAssumeCanonicalNaN(math_random_impl(cx));
++    const double rndVal = math_random_impl(cx);
++    if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsRecordingActive())) {
++      uint8_t recBuf[12] = {};
++      const uint32_t tag = 2u;
++      std::memcpy(recBuf, &tag, 4u);
++      std::memcpy(recBuf + 4u, &rndVal, 8u);
++      mozilla::foxtrace::NotifyRecordingChunk(
++          mozilla::foxtrace::RecordingChunkKind::ExternalInput,
++          2u, mozilla::foxtrace::CurrentInvocationId(),
++          recBuf, sizeof(recBuf));
++    }
++    args.rval().setDoubleAssumeCanonicalNaN(rndVal);
+   }
+   return true;
+ }
+diff --git a/dom/performance/Performance.cpp b/dom/performance/Performance.cpp
+--- a/dom/performance/Performance.cpp
++++ b/dom/performance/Performance.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "Performance.h"
+ 
++#include <cstring>
+ #include <sstream>
+ 
+ #if defined(XP_LINUX)
+@@ -37,6 +38,7 @@
+ #include "mozilla/dom/WorkerRunnable.h"
+ #include "mozilla/dom/WorkerScope.h"
+ #include "nsGlobalWindowInner.h"
++#include "foxtrace/FoxTracePolicy.h"
+ #include "nsRFPService.h"
+ 
+ #define PERFLOG(msg, ...) printf_stderr(msg, ##__VA_ARGS__)
+@@ -154,8 +156,20 @@
+     return rawTime;
+   }
+ 
+-  return nsRFPService::ReduceTimePrecisionAsMSecs(
++  DOMHighResTimeStamp ts = nsRFPService::ReduceTimePrecisionAsMSecs(
+       rawTime, GetRandomTimelineSeed(), mRTPCallerType);
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsRecordingActive())) {
++    uint8_t recBuf[12] = {};
++    const uint32_t tag = 3u;
++    const double v = static_cast<double>(ts);
++    std::memcpy(recBuf, &tag, 4u);
++    std::memcpy(recBuf + 4u, &v, 8u);
++    mozilla::foxtrace::NotifyRecordingChunk(
++        mozilla::foxtrace::RecordingChunkKind::ExternalInput,
++        3u, mozilla::foxtrace::CurrentInvocationId(),
++        recBuf, sizeof(recBuf));
++  }
++  return ts;
+ }
+ 
+ DOMHighResTimeStamp Performance::NowUnclamped() const {
+diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
+--- a/js/src/vm/Interpreter.cpp
++++ b/js/src/vm/Interpreter.cpp
+@@ -13,6 +13,7 @@
+ #include "mozilla/Sprintf.h"
+ #include "mozilla/TimeStamp.h"
+ 
++#include <cstring>
+ #include <string.h>
+ 
+ #include "foxtrace/FoxTracePolicy.h"
+@@ -512,6 +513,11 @@
+       ftForceInterp = true;
+     }
+   }
++  if (FOXTRACE_UNLIKELY(
++          mozilla::foxtrace::ActiveRecordingMode() ==
++          mozilla::foxtrace::RecordingMode::Complete)) {
++    ftForceInterp = true;
++  }
+   jit::EnterJitStatus status =
+       ftForceInterp ? jit::EnterJitStatus::NotEntered
+                     : jit::MaybeEnterJit(cx, state);
+@@ -2281,6 +2287,17 @@
+     CASE(JumpIfFalse) {
+       bool cond = ToBoolean(REGS.stackHandleAt(-1));
+       REGS.sp--;
++      if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsRecordingActive())) {
++        uint8_t bRec[5] = {};
++        const uint32_t pcOff =
++            static_cast<uint32_t>(script->pcToOffset(REGS.pc));
++        std::memcpy(bRec, &pcOff, 4u);
++        bRec[4] = cond ? 0u : 1u;
++        mozilla::foxtrace::NotifyRecordingChunk(
++            mozilla::foxtrace::RecordingChunkKind::Branch,
++            pcOff, mozilla::foxtrace::CurrentInvocationId(),
++            bRec, sizeof(bRec));
++      }
+       if (!cond) {
+         BRANCH(GET_JUMP_OFFSET(REGS.pc));
+       }
+@@ -2290,6 +2307,17 @@
+     CASE(JumpIfTrue) {
+       bool cond = ToBoolean(REGS.stackHandleAt(-1));
+       REGS.sp--;
++      if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsRecordingActive())) {
++        uint8_t bRec[5] = {};
++        const uint32_t pcOff =
++            static_cast<uint32_t>(script->pcToOffset(REGS.pc));
++        std::memcpy(bRec, &pcOff, 4u);
++        bRec[4] = cond ? 1u : 0u;
++        mozilla::foxtrace::NotifyRecordingChunk(
++            mozilla::foxtrace::RecordingChunkKind::Branch,
++            pcOff, mozilla::foxtrace::CurrentInvocationId(),
++            bRec, sizeof(bRec));
++      }
+       if (cond) {
+         BRANCH(GET_JUMP_OFFSET(REGS.pc));
+       }
+diff --git a/js/src/wasm/WasmInstance.cpp b/js/src/wasm/WasmInstance.cpp
+--- a/js/src/wasm/WasmInstance.cpp
++++ b/js/src/wasm/WasmInstance.cpp
+@@ -3033,6 +3033,16 @@
+         0u, sha, funcIndex, bytecodeOffset, static_cast<int64_t>(selector), 0u,
+         0u, UINT32_MAX);
+   }
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsRecordingActive())) {
++    uint8_t wRec[12] = {};
++    std::memcpy(wRec, &funcIndex, 4u);
++    std::memcpy(wRec + 4u, &bytecodeOffset, 4u);
++    std::memcpy(wRec + 8u, &selector, 4u);
++    mozilla::foxtrace::NotifyRecordingChunk(
++        mozilla::foxtrace::RecordingChunkKind::WasmFlow,
++        bytecodeOffset, mozilla::foxtrace::CurrentInvocationId(),
++        wRec, sizeof(wRec));
++  }
+ }
+ 
+ /* static */ void Instance::foxtraceWasmCallIndirect(Instance* instance,
+@@ -4264,6 +4274,14 @@
+     return false;
+   }
+   DebugCodegen(DebugChannel::Function, "]\n");
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsRecordingActive())) {
++    uint8_t hrRec[4] = {};
++    std::memcpy(hrRec, &funcIndex, 4u);
++    mozilla::foxtrace::NotifyRecordingChunk(
++        mozilla::foxtrace::RecordingChunkKind::HostReturn,
++        funcIndex, mozilla::foxtrace::CurrentInvocationId(),
++        hrRec, sizeof(hrRec));
++  }
+ 
+   return true;
+ }

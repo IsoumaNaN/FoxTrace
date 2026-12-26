@@ -1,0 +1,37 @@
+[package]
+name = "foxtrace-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = "0.8.9"
+base64 = "0.22.1"
+brotli = "8.0.2"
+clap.workspace = true
+flate2 = "1.1.11"
+foxtrace-deob = { path = "../foxtrace-deob" }
+foxtrace-proto = { path = "../foxtrace-proto" }
+hex.workspace = true
+percent-encoding = "2.3.2"
+regex = "1.13.2"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-http = { version = "0.6.2", features = ["cors", "limit"] }
+wasmi = "2.0.6"
+wasmparser = "0.264.0"
+wasmprinter = "0.264.0"
+zstd = "0.14.6"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }
+wat = "1.264.0"

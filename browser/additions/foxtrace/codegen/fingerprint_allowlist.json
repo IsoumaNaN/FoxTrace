@@ -1,0 +1,547 @@
+{
+  "schema": "foxtrace.fingerprint_allowlist.v1",
+  "max_webidl_site_id": 1499,
+  "description": "Curated 90-interface WebIDL fingerprinting & device-capability allowlist for Gecko dom/bindings/Codegen.py probes. Every site uses the lock-free gFirstHitSites bitmask to preserve Camoucat stock getter timing parity.",
+  "interfaces": [
+    {
+      "interface": "HTMLCanvasElement",
+      "category": "Canvas",
+      "methods": ["toDataURL", "toBlob", "getContext", "captureStream", "transferControlToOffscreen"],
+      "attributes": []
+    },
+    {
+      "interface": "OffscreenCanvas",
+      "category": "Canvas",
+      "methods": ["getContext", "convertToBlob"],
+      "attributes": []
+    },
+    {
+      "interface": "CanvasRenderingContext2D",
+      "category": "Canvas",
+      "methods": ["getImageData", "putImageData", "measureText", "fillText", "strokeText", "isPointInPath", "isPointInStroke", "getContextAttributes"],
+      "attributes": []
+    },
+    {
+      "interface": "OffscreenCanvasRenderingContext2D",
+      "category": "Canvas",
+      "methods": ["getImageData", "measureText", "fillText", "strokeText", "isPointInPath", "isPointInStroke"],
+      "attributes": []
+    },
+    {
+      "interface": "TextMetrics",
+      "category": "Canvas",
+      "methods": [],
+      "attributes": ["width", "actualBoundingBoxLeft", "actualBoundingBoxRight", "actualBoundingBoxAscent", "actualBoundingBoxDescent", "fontBoundingBoxAscent", "fontBoundingBoxDescent", "alphabeticBaseline"]
+    },
+    {
+      "interface": "ImageData",
+      "category": "Canvas",
+      "methods": [],
+      "attributes": ["width", "height", "data", "colorSpace"]
+    },
+    {
+      "interface": "ImageBitmapRenderingContext",
+      "category": "Canvas",
+      "methods": ["transferFromImageBitmap"],
+      "attributes": []
+    },
+    {
+      "interface": "WebGLRenderingContext",
+      "category": "WebGl",
+      "methods": ["getParameter", "getExtension", "getSupportedExtensions", "getShaderPrecisionFormat", "getContextAttributes", "readPixels", "getActiveAttrib", "getActiveUniform", "getUniform", "getVertexAttrib"],
+      "attributes": []
+    },
+    {
+      "interface": "WebGL2RenderingContext",
+      "category": "WebGl",
+      "methods": ["getParameter", "getExtension", "getSupportedExtensions", "getShaderPrecisionFormat", "getContextAttributes", "readPixels", "getInternalformatParameter", "getIndexedParameter"],
+      "attributes": []
+    },
+    {
+      "interface": "WebGLShaderPrecisionFormat",
+      "category": "WebGl",
+      "methods": [],
+      "attributes": ["rangeMin", "rangeMax", "precision"]
+    },
+    {
+      "interface": "WebGLActiveInfo",
+      "category": "WebGl",
+      "methods": [],
+      "attributes": ["size", "type", "name"]
+    },
+    {
+      "interface": "GPU",
+      "category": "WebGl",
+      "methods": ["requestAdapter", "getPreferredCanvasFormat"],
+      "attributes": ["wgslLanguageFeatures"]
+    },
+    {
+      "interface": "GPUAdapter",
+      "category": "WebGl",
+      "methods": ["requestDevice"],
+      "attributes": ["features", "limits", "info"]
+    },
+    {
+      "interface": "GPUAdapterInfo",
+      "category": "WebGl",
+      "methods": [],
+      "attributes": ["vendor", "architecture", "device", "description"]
+    },
+    {
+      "interface": "GPUDevice",
+      "category": "WebGl",
+      "methods": [],
+      "attributes": ["features", "limits", "adapterInfo"]
+    },
+    {
+      "interface": "GPUSupportedLimits",
+      "category": "WebGl",
+      "methods": [],
+      "attributes": ["maxTextureDimension1D", "maxTextureDimension2D", "maxTextureDimension3D", "maxTextureArrayLayers", "maxBindGroups", "maxBufferSize", "maxComputeWorkgroupStorageSize", "maxComputeInvocationsPerWorkgroup"]
+    },
+    {
+      "interface": "GPUSupportedFeatures",
+      "category": "WebGl",
+      "methods": ["has"],
+      "attributes": []
+    },
+    {
+      "interface": "GPUCanvasContext",
+      "category": "WebGl",
+      "methods": ["configure", "getCurrentTexture"],
+      "attributes": []
+    },
+    {
+      "interface": "WGSLLanguageFeatures",
+      "category": "WebGl",
+      "methods": ["has"],
+      "attributes": []
+    },
+    {
+      "interface": "VideoEncoder",
+      "category": "WebGl",
+      "methods": ["isConfigSupported"],
+      "attributes": []
+    },
+    {
+      "interface": "VideoDecoder",
+      "category": "WebGl",
+      "methods": ["isConfigSupported"],
+      "attributes": []
+    },
+    {
+      "interface": "BaseAudioContext",
+      "category": "WebAudio",
+      "methods": ["createOscillator", "createDynamicsCompressor", "createAnalyser", "createBiquadFilter", "createScriptProcessor"],
+      "attributes": ["sampleRate", "state", "destination", "audioWorklet"]
+    },
+    {
+      "interface": "AudioContext",
+      "category": "WebAudio",
+      "methods": ["getOutputTimestamp"],
+      "attributes": ["baseLatency", "outputLatency"]
+    },
+    {
+      "interface": "OfflineAudioContext",
+      "category": "WebAudio",
+      "methods": ["startRendering"],
+      "attributes": ["length"]
+    },
+    {
+      "interface": "AudioDestinationNode",
+      "category": "WebAudio",
+      "methods": [],
+      "attributes": ["maxChannelCount"]
+    },
+    {
+      "interface": "AudioBuffer",
+      "category": "WebAudio",
+      "methods": ["getChannelData", "copyFromChannel"],
+      "attributes": ["sampleRate", "length", "numberOfChannels"]
+    },
+    {
+      "interface": "AnalyserNode",
+      "category": "WebAudio",
+      "methods": ["getFloatFrequencyData", "getByteFrequencyData", "getFloatTimeDomainData", "getByteTimeDomainData"],
+      "attributes": []
+    },
+    {
+      "interface": "DynamicsCompressorNode",
+      "category": "WebAudio",
+      "methods": [],
+      "attributes": ["reduction"]
+    },
+    {
+      "interface": "OscillatorNode",
+      "category": "WebAudio",
+      "methods": [],
+      "attributes": ["type", "frequency"]
+    },
+    {
+      "interface": "BiquadFilterNode",
+      "category": "WebAudio",
+      "methods": ["getFrequencyResponse"],
+      "attributes": []
+    },
+    {
+      "interface": "AudioNode",
+      "category": "WebAudio",
+      "methods": [],
+      "attributes": ["channelCount", "channelCountMode", "channelInterpretation"]
+    },
+    {
+      "interface": "Navigator",
+      "category": "Navigator",
+      "methods": ["javaEnabled", "sendBeacon", "requestMediaKeySystemAccess", "getGamepads"],
+      "attributes": ["userAgent", "appVersion", "appName", "appCodeName", "platform", "product", "productSub", "vendor", "vendorSub", "oscpu", "buildID", "language", "languages", "hardwareConcurrency", "maxTouchPoints", "webdriver", "cookieEnabled", "doNotTrack", "globalPrivacyControl", "pdfViewerEnabled", "plugins", "mimeTypes", "mediaDevices", "mediaCapabilities", "permissions", "storage", "clipboard", "credentials", "gpu"]
+    },
+    {
+      "interface": "WorkerNavigator",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["userAgent", "appVersion", "appName", "platform", "language", "languages", "hardwareConcurrency", "oscpu", "permissions", "storage", "gpu", "mediaCapabilities"]
+    },
+    {
+      "interface": "Screen",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["width", "height", "availWidth", "availHeight", "availLeft", "availTop", "colorDepth", "pixelDepth", "orientation"]
+    },
+    {
+      "interface": "ScreenOrientation",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["type", "angle"]
+    },
+    {
+      "interface": "Window",
+      "category": "Navigator",
+      "methods": ["matchMedia", "getComputedStyle"],
+      "attributes": ["devicePixelRatio", "innerWidth", "innerHeight", "outerWidth", "outerHeight", "screenX", "screenY", "screenLeft", "screenTop", "speechSynthesis", "visualViewport", "performance", "crypto", "localStorage", "sessionStorage", "indexedDB", "caches"]
+    },
+    {
+      "interface": "VisualViewport",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["width", "height", "scale", "offsetLeft", "offsetTop", "pageLeft", "pageTop"]
+    },
+    {
+      "interface": "MediaQueryList",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["matches", "media"]
+    },
+    {
+      "interface": "HTMLElement",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["offsetWidth", "offsetHeight", "offsetLeft", "offsetTop"]
+    },
+    {
+      "interface": "Element",
+      "category": "Navigator",
+      "methods": ["getBoundingClientRect", "getClientRects"],
+      "attributes": ["clientWidth", "clientHeight", "scrollWidth", "scrollHeight"]
+    },
+    {
+      "interface": "Range",
+      "category": "Navigator",
+      "methods": ["getBoundingClientRect", "getClientRects"],
+      "attributes": []
+    },
+    {
+      "interface": "DOMRectReadOnly",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["x", "y", "width", "height", "top", "right", "bottom", "left"]
+    },
+    {
+      "interface": "FontFace",
+      "category": "Navigator",
+      "methods": ["load"],
+      "attributes": ["status", "family"]
+    },
+    {
+      "interface": "FontFaceSet",
+      "category": "Navigator",
+      "methods": ["check", "load"],
+      "attributes": ["status", "size"]
+    },
+    {
+      "interface": "CSSStyleDeclaration",
+      "category": "Navigator",
+      "methods": ["getPropertyValue"],
+      "attributes": []
+    },
+    {
+      "interface": "PluginArray",
+      "category": "Navigator",
+      "methods": ["item", "namedItem"],
+      "attributes": ["length"]
+    },
+    {
+      "interface": "Plugin",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["name", "description", "filename", "length"]
+    },
+    {
+      "interface": "MimeTypeArray",
+      "category": "Navigator",
+      "methods": ["item", "namedItem"],
+      "attributes": ["length"]
+    },
+    {
+      "interface": "MimeType",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["type", "description", "suffixes", "enabledPlugin"]
+    },
+    {
+      "interface": "MediaDevices",
+      "category": "Navigator",
+      "methods": ["enumerateDevices", "getSupportedConstraints", "getUserMedia", "getDisplayMedia"],
+      "attributes": []
+    },
+    {
+      "interface": "MediaDeviceInfo",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["deviceId", "kind", "label", "groupId"]
+    },
+    {
+      "interface": "MediaCapabilities",
+      "category": "Navigator",
+      "methods": ["decodingInfo", "encodingInfo"],
+      "attributes": []
+    },
+    {
+      "interface": "HTMLMediaElement",
+      "category": "Navigator",
+      "methods": ["canPlayType"],
+      "attributes": []
+    },
+    {
+      "interface": "MediaSource",
+      "category": "Navigator",
+      "methods": ["isTypeSupported"],
+      "attributes": []
+    },
+    {
+      "interface": "MediaRecorder",
+      "category": "Navigator",
+      "methods": ["isTypeSupported"],
+      "attributes": []
+    },
+    {
+      "interface": "MediaKeySystemAccess",
+      "category": "Navigator",
+      "methods": ["getConfiguration"],
+      "attributes": ["keySystem"]
+    },
+    {
+      "interface": "SpeechSynthesis",
+      "category": "Navigator",
+      "methods": ["getVoices"],
+      "attributes": []
+    },
+    {
+      "interface": "SpeechSynthesisVoice",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["voiceURI", "name", "lang", "localService", "default"]
+    },
+    {
+      "interface": "Gamepad",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["id", "index", "mapping", "axes", "buttons"]
+    },
+    {
+      "interface": "Performance",
+      "category": "Navigator",
+      "methods": ["now", "getEntries", "getEntriesByType", "getEntriesByName"],
+      "attributes": ["timeOrigin"]
+    },
+    {
+      "interface": "PerformanceNavigationTiming",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["type", "redirectCount", "domInteractive", "loadEventEnd"]
+    },
+    {
+      "interface": "BatteryManager",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["charging", "chargingTime", "dischargingTime", "level"]
+    },
+    {
+      "interface": "NetworkInformation",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["type", "effectiveType", "downlink", "rtt", "saveData"]
+    },
+    {
+      "interface": "Notification",
+      "category": "Navigator",
+      "methods": [],
+      "attributes": ["permission", "maxActions"]
+    },
+    {
+      "interface": "Document",
+      "category": "Navigator",
+      "methods": ["hasFocus"],
+      "attributes": ["fonts", "visibilityState", "hidden", "referrer", "domain"]
+    },
+    {
+      "interface": "SVGTextContentElement",
+      "category": "Navigator",
+      "methods": ["getComputedTextLength", "getSubStringLength", "getExtentOfChar"],
+      "attributes": []
+    },
+    {
+      "interface": "SVGGraphicsElement",
+      "category": "Navigator",
+      "methods": ["getBBox"],
+      "attributes": []
+    },
+    {
+      "interface": "Permissions",
+      "category": "Permissions",
+      "methods": ["query"],
+      "attributes": []
+    },
+    {
+      "interface": "PermissionStatus",
+      "category": "Permissions",
+      "methods": [],
+      "attributes": ["state", "name"]
+    },
+    {
+      "interface": "CredentialsContainer",
+      "category": "Permissions",
+      "methods": ["get", "create", "preventSilentAccess"],
+      "attributes": []
+    },
+    {
+      "interface": "PublicKeyCredential",
+      "category": "Permissions",
+      "methods": ["isUserVerifyingPlatformAuthenticatorAvailable", "isConditionalMediationAvailable", "getClientCapabilities"],
+      "attributes": []
+    },
+    {
+      "interface": "Geolocation",
+      "category": "Permissions",
+      "methods": ["getCurrentPosition", "watchPosition"],
+      "attributes": []
+    },
+    {
+      "interface": "Clipboard",
+      "category": "Permissions",
+      "methods": ["read", "readText"],
+      "attributes": []
+    },
+    {
+      "interface": "Storage",
+      "category": "Storage",
+      "methods": ["getItem", "setItem", "removeItem", "key", "clear"],
+      "attributes": ["length"]
+    },
+    {
+      "interface": "StorageManager",
+      "category": "Storage",
+      "methods": ["estimate", "persisted", "persist", "getDirectory"],
+      "attributes": []
+    },
+    {
+      "interface": "IDBFactory",
+      "category": "Storage",
+      "methods": ["open", "databases", "deleteDatabase"],
+      "attributes": []
+    },
+    {
+      "interface": "CacheStorage",
+      "category": "Storage",
+      "methods": ["open", "has", "keys", "match"],
+      "attributes": []
+    },
+    {
+      "interface": "BroadcastChannel",
+      "category": "Storage",
+      "methods": ["postMessage"],
+      "attributes": []
+    },
+    {
+      "interface": "ServiceWorkerContainer",
+      "category": "Storage",
+      "methods": ["register", "getRegistration", "getRegistrations"],
+      "attributes": ["controller"]
+    },
+    {
+      "interface": "CookieStore",
+      "category": "Storage",
+      "methods": ["get", "getAll", "set"],
+      "attributes": []
+    },
+    {
+      "interface": "FileSystemDirectoryHandle",
+      "category": "Storage",
+      "methods": ["getFileHandle", "getDirectoryHandle"],
+      "attributes": []
+    },
+    {
+      "interface": "RTCPeerConnection",
+      "category": "WebRtc",
+      "methods": ["createOffer", "createAnswer", "setLocalDescription", "setRemoteDescription", "addIceCandidate", "createDataChannel", "getStats", "getSenders", "getReceivers", "getTransceivers"],
+      "attributes": ["localDescription"]
+    },
+    {
+      "interface": "RTCIceCandidate",
+      "category": "WebRtc",
+      "methods": [],
+      "attributes": ["candidate", "sdpMid", "address", "port", "type", "protocol", "foundation"]
+    },
+    {
+      "interface": "RTCSessionDescription",
+      "category": "WebRtc",
+      "methods": [],
+      "attributes": ["type", "sdp"]
+    },
+    {
+      "interface": "RTCRtpSender",
+      "category": "WebRtc",
+      "methods": ["getCapabilities", "getParameters", "getStats"],
+      "attributes": []
+    },
+    {
+      "interface": "RTCRtpReceiver",
+      "category": "WebRtc",
+      "methods": ["getCapabilities", "getParameters", "getStats"],
+      "attributes": []
+    },
+    {
+      "interface": "RTCRtpTransceiver",
+      "category": "WebRtc",
+      "methods": [],
+      "attributes": ["direction", "currentDirection", "mid"]
+    },
+    {
+      "interface": "RTCStatsReport",
+      "category": "WebRtc",
+      "methods": ["get", "has", "forEach"],
+      "attributes": []
+    },
+    {
+      "interface": "MediaStream",
+      "category": "WebRtc",
+      "methods": ["getTracks", "getAudioTracks", "getVideoTracks"],
+      "attributes": []
+    },
+    {
+      "interface": "MediaStreamTrack",
+      "category": "WebRtc",
+      "methods": ["getCapabilities", "getConstraints", "getSettings"],
+      "attributes": ["label", "kind"]
+    }
+  ]
+}
