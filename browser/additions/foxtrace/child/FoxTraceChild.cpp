@@ -6,6 +6,7 @@
 #include "FoxTraceChild.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -787,6 +788,129 @@ void OnSpiderMonkeyDebuggerCheck(JSContext* aCx, const char* aScriptSha256,
                                aIsDebuggerStmt);
 }
 
+void OnSpiderMonkeyJsDispatchSample(const char* aScriptSha256, const char* aUrl,
+                                    const JsDispatchSample* aSample) noexcept {
+  if (!aSample) {
+    return;
+  }
+  RefPtr<FoxTraceChild> child = FoxTraceChild::GetSingleton();
+  if (!child) {
+    return;
+  }
+  child->EmitJsDispatchSample(aScriptSha256, aUrl, *aSample);
+}
+
+void OnSpiderMonkeySelfReflectionProbe(
+    uint8_t aProbeKind, const char* aTargetSha256, uint32_t aTargetStart,
+    uint32_t aTargetEnd, const char* aCallerSha256, uint32_t aCallerOffset,
+    bool aHasNewlines, const char* aTargetName,
+    const char* aCallerUrl) noexcept {
+  if (aCallerUrl && IsBrowserInternalUrl(std::string_view(aCallerUrl))) {
+    return;
+  }
+  RefPtr<FoxTraceChild> child = FoxTraceChild::GetSingleton();
+  if (!child) {
+    return;
+  }
+  child->EmitSelfReflectionProbe(aProbeKind, aTargetSha256, aTargetStart,
+                                 aTargetEnd, aCallerSha256, aCallerOffset,
+                                 aHasNewlines, aTargetName, aCallerUrl);
+}
+
+void OnSpiderMonkeyDynamicCodeEvaluated(
+    const char* aChildSha256, const char* aParentSha256, uint32_t aParentOffset,
+    bool aIsIndirectEval, const char* aIntroKind,
+    const char* aParentUrl) noexcept {
+  if (aParentUrl && IsBrowserInternalUrl(std::string_view(aParentUrl))) {
+    return;
+  }
+  RefPtr<FoxTraceChild> child = FoxTraceChild::GetSingleton();
+  if (!child) {
+    return;
+  }
+  child->EmitDynamicCodeEvaluated(aChildSha256, aParentSha256, aParentOffset,
+                                  aIsIndirectEval, aIntroKind, aParentUrl);
+}
+
+void OnSpiderMonkeyMonomorphicCallValue(const char* aScriptSha256,
+                                        const char* aUrl,
+                                        uint32_t aBytecodeOffset,
+                                        const char* aUtf8Value,
+                                        uint32_t aValueLen) noexcept {
+  if (aUrl && IsBrowserInternalUrl(std::string_view(aUrl))) {
+    return;
+  }
+  RefPtr<FoxTraceChild> child = FoxTraceChild::GetSingleton();
+  if (!child) {
+    return;
+  }
+  child->RecordMonomorphicCallValue(aScriptSha256, aUrl, aBytecodeOffset,
+                                    aUtf8Value, aValueLen);
+}
+
+void AppendObservedValueJson(std::string& aOut,
+                             const JsObservedValue& aVal) {
+  switch (aVal.tag) {
+    case JsValueTag::Int32:
+      aOut += std::to_string(aVal.int_val);
+      return;
+    case JsValueTag::Double: {
+      if (!std::isfinite(aVal.double_val)) {
+        if (std::isnan(aVal.double_val)) {
+          aOut += "\"NaN\"";
+        } else {
+          aOut += aVal.double_val > 0 ? "\"Infinity\"" : "\"-Infinity\"";
+        }
+        return;
+      }
+      char numBuf[48];
+      const int n = std::snprintf(numBuf, sizeof(numBuf), "%.17g",
+                                  aVal.double_val);
+      if (n > 0 && static_cast<size_t>(n) < sizeof(numBuf)) {
+        aOut.append(numBuf, static_cast<size_t>(n));
+      } else {
+        aOut += "0";
+      }
+      return;
+    }
+    case JsValueTag::Boolean:
+      aOut += (aVal.int_val != 0) ? "true" : "false";
+      return;
+    case JsValueTag::Null:
+      aOut += "null";
+      return;
+    case JsValueTag::Undefined:
+      aOut += "\"<undefined>\"";
+      return;
+    case JsValueTag::String: {
+      const size_t len = aVal.str_len <= sizeof(aVal.str_preview)
+                             ? static_cast<size_t>(aVal.str_len)
+                             : sizeof(aVal.str_preview);
+      aOut.push_back('"');
+      aOut += EscapeJsonString(std::string_view(aVal.str_preview, len),
+                               sizeof(aVal.str_preview));
+      aOut.push_back('"');
+      return;
+    }
+    case JsValueTag::Object:
+      aOut += "\"<object>\"";
+      return;
+    case JsValueTag::BigInt:
+      aOut += "\"<bigint>\"";
+      return;
+    case JsValueTag::Symbol:
+      aOut += "\"<symbol>\"";
+      return;
+    case JsValueTag::Magic:
+      aOut += "\"<tdz>\"";
+      return;
+    case JsValueTag::Missing:
+    default:
+      aOut += "\"<oob>\"";
+      return;
+  }
+}
+
 }  // namespace
 
 FoxTraceChild::FoxTraceChild() : mProcessId(CurrentProcessId()) {}
@@ -858,6 +982,10 @@ void FoxTraceChild::InitializeOnMainThread() {
       &OnSpiderMonkeyWasmDispatch, &OnSpiderMonkeyWasmTrap,
       &OnSpiderMonkeyJsDispatch, &OnSpiderMonkeyJsInvocation,
       &OnSpiderMonkeyRecordingChunk, &OnSpiderMonkeyDebuggerCheck);
+  RegisterSpiderMonkeyWp4Hooks(
+      &OnSpiderMonkeyJsDispatchSample, &OnSpiderMonkeySelfReflectionProbe,
+      &OnSpiderMonkeyDynamicCodeEvaluated,
+      &OnSpiderMonkeyMonomorphicCallValue);
 
   (void)SendAttachRingBuffer(mStreamId, std::move(parentHandle),
                              static_cast<uint64_t>(sizeof(SharedRingBuffer)));
@@ -1595,12 +1723,431 @@ void FoxTraceChild::CheckAndPauseIfNeeded(JSContext* aCx,
   mDebugPaused.store(false, std::memory_order_release);
 }
 
+void FoxTraceChild::EmitJsDispatchSample(
+    const char* aScriptSha256, const char* aUrl,
+    const JsDispatchSample& aSample) noexcept {
+  if (!IsCategoryActive(EventCategory::Vm)) {
+    return;
+  }
+  EventRecord rec{};
+  rec.header.category = static_cast<uint16_t>(EventCategory::Vm);
+  rec.header.event_type =
+      static_cast<uint16_t>(EventType::JsDispatchObservation);
+  rec.header.site_id = aSample.site_id;
+  rec.header.invocation_id = CurrentInvocationId();
+
+  const bool hasSha = (aScriptSha256 && aScriptSha256[0] != '\0');
+  std::string full;
+  full.reserve(256u);
+  full.push_back('{');
+  if (hasSha) {
+    full += "\"module_hash\":\"";
+    full.append(aScriptSha256, strnlen(aScriptSha256, 64u));
+    full += "\",";
+  } else if (aUrl && aUrl[0] != '\0') {
+    full += "\"script_url\":\"";
+    full += EscapeJsonString(std::string_view(aUrl), 512u);
+    full += "\",";
+  }
+  full += "\"bytecode_offset\":";
+  full += std::to_string(aSample.bytecode_offset);
+  if (aSample.has_discriminant) {
+    full += ",\"arm_selector\":";
+    full += std::to_string(aSample.discriminant);
+  }
+  const uint8_t nLocals = aSample.local_count <= kMaxWatchFrameSlots
+                              ? aSample.local_count
+                              : static_cast<uint8_t>(kMaxWatchFrameSlots);
+  if (nLocals > 0) {
+    full += ",\"locals\":{";
+    for (uint8_t i = 0; i < nLocals; ++i) {
+      if (i > 0) {
+        full.push_back(',');
+      }
+      full.push_back('"');
+      full += std::to_string(aSample.locals[i].slot_index);
+      full += "\":";
+      AppendObservedValueJson(full, aSample.locals[i]);
+    }
+    full.push_back('}');
+  }
+  const uint8_t nStack = aSample.stack_count <= kMaxCaptureStackTop
+                             ? aSample.stack_count
+                             : kMaxCaptureStackTop;
+  if (nStack > 0) {
+    full += ",\"stack\":[";
+    for (uint8_t i = 0; i < nStack; ++i) {
+      if (i > 0) {
+        full.push_back(',');
+      }
+      AppendObservedValueJson(full, aSample.stack[i]);
+    }
+    full.push_back(']');
+  }
+  full.push_back('}');
+
+  if (full.size() <= kInlinePayloadSize) {
+    SetInlineUtf8(rec, full);
+  } else {
+    const uint64_t artId = AllocateArtifactId();
+    if (SubmitArtifact(ArtifactKind::Unknown, artId, 0u, 0u,
+                       "{\"kind\":\"js_dispatch_sample\"}",
+                       reinterpret_cast<const uint8_t*>(full.data()),
+                       full.size())) {
+      rec.header.artifact_id = artId;
+    }
+    char buf[160];
+    int n = 0;
+    if (hasSha && aSample.has_discriminant) {
+      n = std::snprintf(
+          buf, sizeof(buf),
+          "{\"module_hash\":\"%.64s\",\"bytecode_offset\":%u,"
+          "\"arm_selector\":%d}",
+          aScriptSha256, static_cast<unsigned>(aSample.bytecode_offset),
+          static_cast<int>(aSample.discriminant));
+    }
+    if ((n <= 0 || static_cast<size_t>(n) > kInlinePayloadSize) && hasSha) {
+      n = std::snprintf(
+          buf, sizeof(buf),
+          "{\"module_hash\":\"%.64s\",\"bytecode_offset\":%u}",
+          aScriptSha256, static_cast<unsigned>(aSample.bytecode_offset));
+    }
+    if (n <= 0 || static_cast<size_t>(n) > kInlinePayloadSize) {
+      if (aSample.has_discriminant) {
+        n = std::snprintf(
+            buf, sizeof(buf),
+            "{\"bytecode_offset\":%u,\"arm_selector\":%d}",
+            static_cast<unsigned>(aSample.bytecode_offset),
+            static_cast<int>(aSample.discriminant));
+      } else {
+        n = std::snprintf(buf, sizeof(buf), "{\"bytecode_offset\":%u}",
+                          static_cast<unsigned>(aSample.bytecode_offset));
+      }
+    }
+    if (n > 0 && static_cast<size_t>(n) <= kInlinePayloadSize) {
+      SetInlineUtf8(rec, std::string_view(buf, static_cast<size_t>(n)));
+    }
+  }
+  (void)EmitEvent(rec);
+}
+
+void FoxTraceChild::EmitSelfReflectionProbe(
+    uint8_t aProbeKind, const char* aTargetSha256, uint32_t aTargetStart,
+    uint32_t aTargetEnd, const char* aCallerSha256, uint32_t aCallerOffset,
+    bool aHasNewlines, const char* aTargetName,
+    const char* aCallerUrl) noexcept {
+  if (!IsCategoryActive(EventCategory::Runtime)) {
+    return;
+  }
+  if (aCallerUrl && IsBrowserInternalUrl(std::string_view(aCallerUrl))) {
+    return;
+  }
+
+  const std::string_view targetSha(
+      aTargetSha256 ? aTargetSha256 : "",
+      aTargetSha256 ? strnlen(aTargetSha256, 64u) : 0u);
+  const std::string_view callerSha(
+      aCallerSha256 ? aCallerSha256 : "",
+      aCallerSha256 ? strnlen(aCallerSha256, 64u) : 0u);
+  const std::string_view targetName(
+      aTargetName ? aTargetName : "",
+      aTargetName ? strnlen(aTargetName, 64u) : 0u);
+
+  // Bounded dedup prevents tight anti-bot toString()/Error.stack loops from
+  // flooding the SHM ring while preserving every unique (target, caller) edge.
+  {
+    std::string dedupKey;
+    dedupKey.reserve(160u);
+    dedupKey.push_back(static_cast<char>('0' + (aProbeKind % 10u)));
+    dedupKey.push_back('|');
+    dedupKey.append(targetSha.data(), targetSha.size());
+    dedupKey.push_back('|');
+    dedupKey += std::to_string(aTargetStart);
+    dedupKey.push_back(':');
+    dedupKey += std::to_string(aTargetEnd);
+    dedupKey.push_back('|');
+    dedupKey.append(callerSha.data(), callerSha.size());
+    dedupKey.push_back('|');
+    dedupKey += std::to_string(aCallerOffset);
+    if (targetSha.empty() && !targetName.empty()) {
+      dedupKey.push_back('|');
+      dedupKey.append(targetName.data(), targetName.size());
+    }
+    std::lock_guard<std::mutex> lock(mWp4ProbeMutex);
+    if (mSeenSelfReflectionKeys.find(dedupKey) !=
+        mSeenSelfReflectionKeys.end()) {
+      return;
+    }
+    if (mSeenSelfReflectionKeys.size() >= kMaxWp4DedupEntries) {
+      return;
+    }
+    mSeenSelfReflectionKeys.insert(std::move(dedupKey));
+  }
+
+  const char* probeName = (aProbeKind == 0u)
+                              ? "fn_to_string"
+                              : (aProbeKind == 1u ? "host_fn_to_string"
+                                                  : "error_stack");
+  std::string full;
+  full.reserve(320u);
+  full += "{\"probe\":\"";
+  full += probeName;
+  full += "\"";
+  if (aProbeKind != 2u) {
+    if (!targetSha.empty()) {
+      full += ",\"target_script_sha256\":\"";
+      full.append(targetSha.data(), targetSha.size());
+      full += "\"";
+    }
+    full += ",\"target_start\":";
+    full += std::to_string(aTargetStart);
+    full += ",\"target_end\":";
+    full += std::to_string(aTargetEnd);
+    full += ",\"has_newlines\":";
+    full += aHasNewlines ? "true" : "false";
+    if (!targetName.empty()) {
+      full += ",\"target_name\":\"";
+      full += EscapeJsonString(targetName, 64u);
+      full += "\"";
+    }
+  }
+  if (!callerSha.empty()) {
+    full += ",\"caller_script_sha256\":\"";
+    full.append(callerSha.data(), callerSha.size());
+    full += "\"";
+  }
+  full += ",\"caller_offset\":";
+  full += std::to_string(aCallerOffset);
+  full.push_back('}');
+
+  EventRecord rec{};
+  rec.header.category = static_cast<uint16_t>(EventCategory::Runtime);
+  rec.header.event_type =
+      static_cast<uint16_t>(EventType::SelfReflectionProbe);
+  rec.header.site_id = aCallerOffset;
+  rec.header.invocation_id = CurrentInvocationId();
+
+  if (full.size() <= kInlinePayloadSize) {
+    SetInlineUtf8(rec, full);
+  } else {
+    const uint64_t artId = AllocateArtifactId();
+    if (SubmitArtifact(ArtifactKind::Unknown, artId, 0u, 0u,
+                       "{\"kind\":\"self_reflection_probe\"}",
+                       reinterpret_cast<const uint8_t*>(full.data()),
+                       full.size())) {
+      rec.header.artifact_id = artId;
+    }
+    char buf[160];
+    int n = 0;
+    if (!targetSha.empty()) {
+      n = std::snprintf(
+          buf, sizeof(buf),
+          "{\"target_script_sha256\":\"%.*s\",\"start\":%u,\"end\":%u}",
+          static_cast<int>(targetSha.size()), targetSha.data(),
+          static_cast<unsigned>(aTargetStart),
+          static_cast<unsigned>(aTargetEnd));
+    } else if (!callerSha.empty()) {
+      n = std::snprintf(
+          buf, sizeof(buf),
+          "{\"probe\":\"%.18s\",\"caller_script_sha256\":\"%.*s\"}",
+          probeName, static_cast<int>(callerSha.size()), callerSha.data());
+    } else {
+      n = std::snprintf(
+          buf, sizeof(buf),
+          "{\"probe\":\"%.24s\",\"caller_offset\":%u}",
+          probeName, static_cast<unsigned>(aCallerOffset));
+    }
+    if (n > 0 && static_cast<size_t>(n) <= kInlinePayloadSize) {
+      SetInlineUtf8(rec, std::string_view(buf, static_cast<size_t>(n)));
+    }
+  }
+  (void)EmitEvent(rec);
+}
+
+void FoxTraceChild::EmitDynamicCodeEvaluated(
+    const char* aChildSha256, const char* aParentSha256, uint32_t aParentOffset,
+    bool aIsIndirectEval, const char* aIntroKind,
+    const char* aParentUrl) noexcept {
+  if (!IsCategoryActive(EventCategory::Vm)) {
+    return;
+  }
+  if (aParentUrl && IsBrowserInternalUrl(std::string_view(aParentUrl))) {
+    return;
+  }
+
+  const std::string_view childSha(
+      aChildSha256 ? aChildSha256 : "",
+      aChildSha256 ? strnlen(aChildSha256, 64u) : 0u);
+  const std::string_view parentSha(
+      aParentSha256 ? aParentSha256 : "",
+      aParentSha256 ? strnlen(aParentSha256, 64u) : 0u);
+  if (childSha.empty() && parentSha.empty()) {
+    return;
+  }
+  const std::string_view kind(
+      (aIntroKind && aIntroKind[0] != '\0') ? aIntroKind : "eval");
+
+  {
+    std::string dedupKey;
+    dedupKey.reserve(160u);
+    dedupKey.append(childSha.data(), childSha.size());
+    dedupKey.push_back('|');
+    dedupKey.append(parentSha.data(), parentSha.size());
+    dedupKey.push_back('|');
+    dedupKey += std::to_string(aParentOffset);
+    dedupKey.push_back(aIsIndirectEval ? '1' : '0');
+    std::lock_guard<std::mutex> lock(mWp4ProbeMutex);
+    if (mSeenDynamicCodeKeys.find(dedupKey) != mSeenDynamicCodeKeys.end()) {
+      return;
+    }
+    if (mSeenDynamicCodeKeys.size() >= kMaxWp4DedupEntries) {
+      return;
+    }
+    mSeenDynamicCodeKeys.insert(std::move(dedupKey));
+  }
+
+  std::string full;
+  full.reserve(320u);
+  full += "{\"child_script_sha256\":\"";
+  full.append(childSha.data(), childSha.size());
+  full += "\",\"parent_script_sha256\":\"";
+  full.append(parentSha.data(), parentSha.size());
+  full += "\",\"parent_bytecode_offset\":";
+  full += std::to_string(aParentOffset);
+  full += ",\"is_indirect_eval\":";
+  full += aIsIndirectEval ? "true" : "false";
+  full += ",\"kind\":\"";
+  full += EscapeJsonString(kind, 32u);
+  full += "\"}";
+
+  EventRecord rec{};
+  rec.header.category = static_cast<uint16_t>(EventCategory::Vm);
+  rec.header.event_type =
+      static_cast<uint16_t>(EventType::DynamicCodeEvaluated);
+  rec.header.site_id = aParentOffset;
+  rec.header.invocation_id = CurrentInvocationId();
+
+  if (full.size() <= kInlinePayloadSize) {
+    SetInlineUtf8(rec, full);
+  } else {
+    const uint64_t artId = AllocateArtifactId();
+    if (SubmitArtifact(ArtifactKind::Unknown, artId, 0u, 0u,
+                       "{\"kind\":\"dynamic_code_evaluated\"}",
+                       reinterpret_cast<const uint8_t*>(full.data()),
+                       full.size())) {
+      rec.header.artifact_id = artId;
+    }
+    char buf[160];
+    int n = 0;
+    if (!childSha.empty()) {
+      n = std::snprintf(
+          buf, sizeof(buf),
+          "{\"child_script_sha256\":\"%.*s\",\"is_indirect_eval\":%s}",
+          static_cast<int>(childSha.size()), childSha.data(),
+          aIsIndirectEval ? "true" : "false");
+    } else {
+      n = std::snprintf(
+          buf, sizeof(buf),
+          "{\"parent_script_sha256\":\"%.*s\",\"is_indirect_eval\":%s}",
+          static_cast<int>(parentSha.size()), parentSha.data(),
+          aIsIndirectEval ? "true" : "false");
+    }
+    if (n > 0 && static_cast<size_t>(n) <= kInlinePayloadSize) {
+      SetInlineUtf8(rec, std::string_view(buf, static_cast<size_t>(n)));
+    }
+  }
+  (void)EmitEvent(rec);
+}
+
+void FoxTraceChild::RecordMonomorphicCallValue(
+    const char* aScriptSha256, const char* aUrl, uint32_t aBytecodeOffset,
+    const char* aUtf8Value, uint32_t aValueLen) noexcept {
+  if (ActiveRecordingMode() != RecordingMode::Complete ||
+      !CanEmitMonomorphicCallChunk() || !aScriptSha256 ||
+      aScriptSha256[0] == '\0' || !aUtf8Value || aValueLen == 0u ||
+      aValueLen > 256u) {
+    return;
+  }
+  if (aUrl && IsBrowserInternalUrl(std::string_view(aUrl))) {
+    return;
+  }
+
+  const std::string_view sha(aScriptSha256, strnlen(aScriptSha256, 64u));
+  if (sha.size() != 64u) {
+    return;
+  }
+  const std::string_view val(aUtf8Value, aValueLen);
+
+  bool emitChunk = false;
+  bool markPolymorphic = false;
+  {
+    std::string siteKey;
+    siteKey.reserve(80u);
+    siteKey.append(sha.data(), sha.size());
+    siteKey.push_back(':');
+    siteKey += std::to_string(aBytecodeOffset);
+
+    std::lock_guard<std::mutex> lock(mWp4ProbeMutex);
+    auto it = mMonomorphicCallSites.find(siteKey);
+    if (it == mMonomorphicCallSites.end()) {
+      if (mMonomorphicCallSites.size() >= kMaxMonomorphicSites) {
+        return;
+      }
+      MonomorphicSiteState st{};
+      st.firstValue.assign(val.data(), val.size());
+      st.polymorphic = false;
+      mMonomorphicCallSites.emplace(std::move(siteKey), std::move(st));
+      emitChunk = true;
+    } else if (!it->second.polymorphic && it->second.firstValue != val) {
+      it->second.polymorphic = true;
+      emitChunk = true;
+      markPolymorphic = true;
+    }
+  }
+  if (!emitChunk) {
+    return;
+  }
+
+  const uint32_t prevCount =
+      gMonomorphicCallChunkCount.fetch_add(1u, std::memory_order_relaxed);
+  if (prevCount >= kMaxMonomorphicCallChunks) {
+    return;
+  }
+
+  std::string payload;
+  payload.reserve(128u + val.size() * 2u);
+  payload += "{\"script_sha256\":\"";
+  payload.append(sha.data(), sha.size());
+  payload += "\",\"bytecode_offset\":";
+  payload += std::to_string(aBytecodeOffset);
+  payload += ",\"value\":\"";
+  payload += EscapeJsonString(val, 256u);
+  payload += "\"";
+  if (markPolymorphic) {
+    payload += ",\"polymorphic\":true";
+  }
+  payload.push_back('}');
+
+  SubmitRecordingChunk(RecordingChunkKind::CallSiteMonomorphicValue,
+                       aBytecodeOffset, CurrentInvocationId(),
+                       reinterpret_cast<const uint8_t*>(payload.data()),
+                       static_cast<uint32_t>(payload.size()));
+}
+
 mozilla::ipc::IPCResult FoxTraceChild::RecvUpdateSessionPolicy(
     const FoxTracePolicyUpdate& aPolicy) {
   const uint64_t prevSession = gSessionId.load(std::memory_order_relaxed);
   if (aPolicy.sessionId() == 0u || aPolicy.sessionId() != prevSession) {
-    std::lock_guard<std::mutex> lock(mInternedUrlMutex);
-    mInternedUrlArtifacts.clear();
+    {
+      std::lock_guard<std::mutex> lock(mInternedUrlMutex);
+      mInternedUrlArtifacts.clear();
+    }
+    {
+      std::lock_guard<std::mutex> lock(mWp4ProbeMutex);
+      mSeenSelfReflectionKeys.clear();
+      mSeenDynamicCodeKeys.clear();
+      mMonomorphicCallSites.clear();
+    }
   }
   SessionPolicy policy{};
   policy.session_id = aPolicy.sessionId();
@@ -1637,6 +2184,16 @@ mozilla::ipc::IPCResult FoxTraceChild::RecvUpdateArmedSitesSpec(
     e.script_sha256[n] = '\0';
     e.bytecode_offset = wire.bytecodeOffset();
     e.sample_budget = wire.sampleBudget();
+    const size_t nSlots = wire.watchFrameSlots().Length() < kMaxWatchFrameSlots
+                              ? wire.watchFrameSlots().Length()
+                              : kMaxWatchFrameSlots;
+    e.watch_frame_slot_count = static_cast<uint8_t>(nSlots);
+    for (size_t sIdx = 0; sIdx < nSlots; ++sIdx) {
+      e.watch_frame_slots[sIdx] = wire.watchFrameSlots()[sIdx];
+    }
+    e.capture_stack_top = wire.captureStackTop() <= kMaxCaptureStackTop
+                              ? wire.captureStackTop()
+                              : kMaxCaptureStackTop;
     entries.push_back(e);
   }
   UpdateArmedSiteTable(entries.empty() ? nullptr : entries.data(),
@@ -2013,13 +2570,22 @@ void FoxTraceChild::ActorDestroy(ActorDestroyReason aReason) {
                                 nullptr);
   RegisterSpiderMonkeyRegistryHooks(nullptr, nullptr, nullptr, nullptr, nullptr,
                                     nullptr, nullptr, nullptr, nullptr, nullptr);
+  RegisterSpiderMonkeyWp4Hooks(nullptr, nullptr, nullptr, nullptr);
+  RegisterSpiderMonkeyWp4RegistryHooks(nullptr);
   gDocumentStartCount.store(0u, std::memory_order_release);
   gActiveBreakpointCount.store(0u, std::memory_order_release);
   gDebugSteppingActive.store(false, std::memory_order_release);
   gArmedSiteCount.store(0u, std::memory_order_release);
+  gHasArmedJsSites.store(false, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(mInternedUrlMutex);
     mInternedUrlArtifacts.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(mWp4ProbeMutex);
+    mSeenSelfReflectionKeys.clear();
+    mSeenDynamicCodeKeys.clear();
+    mMonomorphicCallSites.clear();
   }
   {
     std::lock_guard<std::mutex> lock(gSingletonMutex);

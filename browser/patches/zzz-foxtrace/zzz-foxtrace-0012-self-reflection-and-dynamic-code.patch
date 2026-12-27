@@ -1,0 +1,222 @@
+diff --git a/js/src/vm/JSFunction.cpp b/js/src/vm/JSFunction.cpp
+--- a/js/src/vm/JSFunction.cpp
++++ b/js/src/vm/JSFunction.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "mozilla/Maybe.h"
+ 
++#include "foxtrace/FoxTracePolicy.h"
+ #include "jsapi.h"
+ #include "jstypes.h"
+ 
+@@ -1019,9 +1020,97 @@
+     return false;
+   }
+ 
+-  JSString* str = fun_toStringHelper(cx, obj, /* isToSource = */ false);
++  RootedString str(cx, fun_toStringHelper(cx, obj, /* isToSource = */ false));
+   if (!str) {
+     return false;
++  }
++
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Runtime))) {
++    js::NonBuiltinScriptFrameIter ftIter(cx);
++    if (!ftIter.done() && ftIter.hasScript()) {
++      JSScript* ftCaller = ftIter.script();
++      if (ftCaller && !ftCaller->selfHosted()) {
++        JSFunction* ftTarget =
++            obj->is<JSFunction>() ? &obj->as<JSFunction>() : nullptr;
++        const bool ftSkip = ftTarget && ftTarget->isSelfHostedOrIntrinsic();
++        if (!ftSkip) {
++          char ftTargetSha[65] = {};
++          char ftCallerSha[65] = {};
++          char ftTargetName[49] = {};
++          uint32_t ftStart = 0u;
++          uint32_t ftEnd = 0u;
++          uint8_t ftKind = 1u;
++          if (ftTarget && ftTarget->isInterpreted() &&
++              ftTarget->hasBaseScript()) {
++            ftKind = 0u;
++            BaseScript* ftBs = ftTarget->baseScript();
++            if (ftBs) {
++              ftStart = ftBs->toStringStart();
++              ftEnd = ftBs->toStringEnd();
++              if (ftBs->scriptSource()) {
++                (void)mozilla::foxtrace::LookupScriptSourceHash(
++                    ftBs->scriptSource()->id(), ftTargetSha);
++              }
++            }
++          }
++          bool ftHasNewlines = false;
++          {
++            JS::AutoCheckCannotGC nogc;
++            if (ftTarget && ftTarget->maybePartialExplicitName()) {
++              JSAtom* nameAtom = ftTarget->maybePartialExplicitName();
++              const size_t nLen = nameAtom->length() < 48u
++                                      ? nameAtom->length()
++                                      : 48u;
++              if (nameAtom->hasLatin1Chars()) {
++                const JS::Latin1Char* nc = nameAtom->latin1Chars(nogc);
++                for (size_t i = 0; i < nLen; ++i) {
++                  ftTargetName[i] =
++                      nc[i] < 0x80u ? static_cast<char>(nc[i]) : '?';
++                }
++                ftTargetName[nLen] = '\0';
++              } else {
++                const char16_t* nc = nameAtom->twoByteChars(nogc);
++                for (size_t i = 0; i < nLen; ++i) {
++                  ftTargetName[i] =
++                      nc[i] < 0x80u ? static_cast<char>(nc[i]) : '?';
++                }
++                ftTargetName[nLen] = '\0';
++              }
++            }
++            if (str->isLinear()) {
++              JSLinearString& lin = str->asLinear();
++              const size_t scanLen =
++                  lin.length() < 4096u ? lin.length() : 4096u;
++              if (lin.hasLatin1Chars()) {
++                const JS::Latin1Char* sc = lin.latin1Chars(nogc);
++                for (size_t i = 0; i < scanLen; ++i) {
++                  if (sc[i] == '\n' || sc[i] == '\r') {
++                    ftHasNewlines = true;
++                    break;
++                  }
++                }
++              } else {
++                const char16_t* sc = lin.twoByteChars(nogc);
++                for (size_t i = 0; i < scanLen; ++i) {
++                  if (sc[i] == u'\n' || sc[i] == u'\r') {
++                    ftHasNewlines = true;
++                    break;
++                  }
++                }
++              }
++            }
++          }
++          (void)mozilla::foxtrace::LookupScriptSourceHash(
++              ftCaller->scriptSource()->id(), ftCallerSha);
++          const uint32_t ftCallerOff =
++              static_cast<uint32_t>(ftCaller->pcToOffset(ftIter.pc()));
++          mozilla::foxtrace::NotifySelfReflectionProbe(
++              ftKind, ftTargetSha, ftStart, ftEnd, ftCallerSha, ftCallerOff,
++              ftHasNewlines, ftTargetName, ftCaller->filename());
++        }
++      }
++    }
+   }
+ 
+   args.rval().setString(str);
+@@ -1576,6 +1665,23 @@
+       !UpdateDebugMetadata(cx, funScript, instantiateOptions, undefValue,
+                            nullptr, maybeScript, maybeScript)) {
+     return false;
++  }
++
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Vm))) {
++    if (funScript && !funScript->selfHosted()) {
++      char ftChildSha[65] = {};
++      char ftParentSha[65] = {};
++      (void)mozilla::foxtrace::LookupScriptSourceHash(
++          funScript->scriptSource()->id(), ftChildSha);
++      if (maybeScript && maybeScript->scriptSource()) {
++        (void)mozilla::foxtrace::LookupScriptSourceHash(
++            maybeScript->scriptSource()->id(), ftParentSha);
++      }
++      mozilla::foxtrace::NotifyDynamicCodeEvaluated(
++          ftChildSha, ftParentSha, pcOffset, true, "function_ctor",
++          maybeScript ? maybeScript->filename() : nullptr);
++    }
+   }
+ 
+   if (fun->isInterpreted()) {
+diff --git a/js/src/vm/ErrorObject.cpp b/js/src/vm/ErrorObject.cpp
+--- a/js/src/vm/ErrorObject.cpp
++++ b/js/src/vm/ErrorObject.cpp
+@@ -13,6 +13,7 @@
+ #include <cstring>
+ #include <utility>
+ 
++#include "foxtrace/FoxTracePolicy.h"
+ #include "jspubtd.h"
+ #include "NamespaceImports.h"
+ 
+@@ -781,6 +782,24 @@
+     stackString = ConcatStrings<CanGC>(cx, stringified, stackString);
+   }
+ 
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Runtime))) {
++    js::NonBuiltinScriptFrameIter ftIter(cx);
++    if (!ftIter.done() && ftIter.hasScript()) {
++      JSScript* ftCaller = ftIter.script();
++      if (ftCaller && !ftCaller->selfHosted()) {
++        char ftCallerSha[65] = {};
++        (void)mozilla::foxtrace::LookupScriptSourceHash(
++            ftCaller->scriptSource()->id(), ftCallerSha);
++        const uint32_t ftCallerOff =
++            static_cast<uint32_t>(ftCaller->pcToOffset(ftIter.pc()));
++        mozilla::foxtrace::NotifySelfReflectionProbe(
++            2u, "", 0u, 0u, ftCallerSha, ftCallerOff, false,
++            "Error.prototype.stack", ftCaller->filename());
++      }
++    }
++  }
++
+   args.rval().setString(stackString);
+   return true;
+ }
+diff --git a/js/src/builtin/Eval.cpp b/js/src/builtin/Eval.cpp
+--- a/js/src/builtin/Eval.cpp
++++ b/js/src/builtin/Eval.cpp
+@@ -3,6 +3,8 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "builtin/Eval.h"
++
++#include "foxtrace/FoxTracePolicy.h"
+ 
+ #include "mozilla/HashFunctions.h"
+ #include "mozilla/Range.h"
+@@ -294,6 +296,11 @@
+   }
+ 
+   EvalScriptGuard esg(cx);
++  RootedScript ftParentScript(cx, callerScript);
++  uint32_t ftParentOff =
++      (evalType == DIRECT_EVAL && callerScript && pc)
++          ? static_cast<uint32_t>(callerScript->pcToOffset(pc))
++          : 0u;
+ 
+   if (evalType == DIRECT_EVAL && caller.isFunctionFrame()) {
+     esg.lookupInEvalCache(linearStr, callerScript, pc);
+@@ -372,7 +379,27 @@
+       return false;
+     }
+ 
++    ftParentScript = maybeScript;
++    ftParentOff = pcOffset;
+     esg.setNewScript(script);
++  }
++
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::IsCategoryActive(
++          mozilla::foxtrace::EventCategory::Vm))) {
++    JSScript* ftChild = esg.script();
++    if (ftChild && !ftChild->selfHosted()) {
++      char ftChildSha[65] = {};
++      char ftParentSha[65] = {};
++      (void)mozilla::foxtrace::LookupScriptSourceHash(
++          ftChild->scriptSource()->id(), ftChildSha);
++      if (ftParentScript && ftParentScript->scriptSource()) {
++        (void)mozilla::foxtrace::LookupScriptSourceHash(
++            ftParentScript->scriptSource()->id(), ftParentSha);
++      }
++      mozilla::foxtrace::NotifyDynamicCodeEvaluated(
++          ftChildSha, ftParentSha, ftParentOff, evalType == INDIRECT_EVAL,
++          "eval", ftParentScript ? ftParentScript->filename() : nullptr);
++    }
+   }
+ 
+   return ExecuteKernel(cx, esg.script(), env, NullFramePtr() /* evalInFrame */,

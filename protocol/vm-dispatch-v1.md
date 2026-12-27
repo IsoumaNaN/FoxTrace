@@ -1,7 +1,9 @@
-# FoxTrace VM Dispatch & Wasm Lineage Specification (v1, M3)
+# FoxTrace VM Dispatch, Self-Reflection & Wasm Lineage Specification (v1, M3/M7)
 
 - **Schema ID**: `foxtrace.vm_dispatch.v1`
-- **Opt-In Capability**: `wasm_dispatch: true` in `POST /api/sessions/start` (`FOXTRACE_WASM_DISPATCH=1`)
+- **Capabilities**:
+  - `wasm_dispatch: true` (`FOXTRACE_WASM_DISPATCH=1`): enables Wasm Baseline `br_table` / `call_indirect` dispatch probes, `ReadWasmMemory`, and `WasmBrTable` / `WasmCallIndirect` armed sites.
+  - **JS Dispatch Hot-Arming (M7 WP4)**: `ArmedSiteKind::JsDispatch` sites can be armed dynamically at any point during an active session (even when `wasm_dispatch: false`) via the lock-free `gHasArmedJsSites` atomic interpreter gate (zero overhead when no JS sites are armed).
 - **Control Pipe**: `\\.\pipe\foxtrace-ctl-<session_hex>-<pid>` (`FOXTRACE_PIPE_CTL`, User-SID DACL + 64B `LocalIpcHello`, length-prefixed JSON `ControlEnvelope` bounded at 16 MiB)
 
 ---
@@ -12,10 +14,18 @@
 | :--- | ---: | :--- |
 | `wasm_dispatch_observation` | 40 | SpiderMonkey Wasm Baseline `br_table` arm / `call_indirect` slot & callee |
 | `wasm_execution_outcome` | 41 | Wasm trap / execution return summary |
-| `js_dispatch_observation` | 42 | Armed JS `switch`/loop interpreter dispatcher observation |
+| `js_dispatch_observation` | 42 | Armed JS `JumpTarget`/`LoopHead`/`TableSwitch` interpreter observation (optional `locals` + `stack` snapshots; spills full JSON to `ArtifactKind::Unknown` with `{"kind":"js_dispatch_sample"}` when `> 128 B`) |
 | `js_invocation_start` | 43 | 64-bit `invocation_id` entry point |
 | `js_invocation_settle` | 44 | 64-bit `invocation_id` completion/rejection |
 | `js_invocation_request` | 45 | Explicit correlation between `invocation_id` and Necko `request_id` |
+| `self_reflection_probe` | 46 | (`EventCategory::Runtime`) `Function.prototype.toString` on scripted/host functions and `Error.prototype.stack` reads; full JSON `{probe, target_script_sha256, target_start, target_end, caller_script_sha256, caller_offset, has_newlines}` spills to `{"kind":"self_reflection_probe"}` artifact when `> 128 B` |
+| `dynamic_code_evaluated` | 47 | (`EventCategory::Vm`) Direct/indirect `eval(...)` and `new Function(...)` parent lineage; full JSON `{child_script_sha256, parent_script_sha256, parent_bytecode_offset, is_indirect_eval, kind}` spills to `{"kind":"dynamic_code_evaluated"}` artifact when `> 128 B` |
+
+### 1.1 Deterministic Recording Chunk Extension (`.ftrec`, M7 WP4)
+
+| `RecordingChunkKind` | Value | Payload Format (UTF-8 JSON) |
+| :--- | ---: | :--- |
+| `call_site_monomorphic_value` | 7 | Emitted in `RecordingMode::Complete` (bounded per process) for primitive string-returning call sites: `{"script_sha256":"<64-hex>","bytecode_offset":128,"value":"..."}` (adds `"polymorphic":true` if a second distinct value is observed at the same site) |
 
 ---
 
@@ -81,8 +91,10 @@ Response:
 
 ### 2.2 `POST /api/sessions/{id}/vm/arm-sites`
 Arms static JS/Wasm dispatcher sites for live observation.
-- **Fail-Closed**: Returns `409 Conflict` if `wasm_dispatch` is not enabled on the session.
-- Validates every `script_hash` as 64-char lowercase hex SHA-256 and caps total armed sites at 256.
+- **Hot-Arming & Fail-Closed**:
+  - `ArmedSiteKind::JsDispatch` sites can be hot-armed on any active session (even without `wasm_dispatch: true`).
+  - `WasmBrTable` / `WasmCallIndirect` sites still fail closed with `409 Conflict` / `capability_disabled` if `wasm_dispatch` is not enabled on the session.
+- Validates every `script_hash` as 64-char lowercase hex SHA-256, caps total armed sites at 256 (wire max 2048), caps `watch_frame_slots` to `<= 8` `u16` indices, and caps `capture_stack_top` to `0..=4`.
 - Persists active site list atomically to `<session_dir>/derived/armed_sites.json` (never mutates evidence) and forwards `UpdateArmedSites` over the Control Named Pipe when the session is active.
 
 Request:
@@ -95,13 +107,15 @@ Request:
       "script_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "bytecode_offset": 128,
       "label": "main_dispatcher",
-      "sample_budget": 1000
+      "sample_budget": 1000,
+      "watch_frame_slots": [0, 1],
+      "capture_stack_top": 2
     }
   ],
   "replace": true
 }
 ```
-*(Note: `site_id` defaults sequentially `< 2048` when omitted; `kind` defaults to `"js_dispatch"`, supports `"js_dispatch" | "wasm_br_table" | "wasm_call_indirect"`; `script_sha256` accepted as alias for `script_hash`.)*
+*(Note: `site_id` defaults sequentially `< 2048` when omitted; `kind` defaults to `"js_dispatch"`, supports `"js_dispatch" | "wasm_br_table" | "wasm_call_indirect"`; `script_sha256` accepted as alias for `script_hash`; `watch_frame_slots` defaults to `[]` and snapshots unaliased locals `< nfixed` or actual args `slot - nfixed`; `capture_stack_top` defaults to `0` and captures top N operand stack values `sp[-1..-N]`.)*
 Response:
 ```json
 {

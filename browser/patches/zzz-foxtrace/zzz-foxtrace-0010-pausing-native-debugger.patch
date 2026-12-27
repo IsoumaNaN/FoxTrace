@@ -1,12 +1,12 @@
 diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
 --- a/js/src/vm/Interpreter.cpp
 +++ b/js/src/vm/Interpreter.cpp
-@@ -505,11 +505,16 @@
+@@ -750,11 +750,16 @@
    });
  
    bool ftForceInterp = false;
--  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedSites())) {
-+  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedSites() ||
+-  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedJsSites())) {
++  if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedJsSites() ||
 +                        mozilla::foxtrace::HasActiveBreakpoints())) {
      char ftSha[65] = {};
 -    if (mozilla::foxtrace::LookupScriptSourceHash(
@@ -22,7 +22,7 @@ diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
        ftForceInterp = true;
      }
    }
-@@ -2005,6 +2010,9 @@
+@@ -2250,6 +2255,9 @@
    INIT_COVERAGE();
    COUNT_COVERAGE_MAIN();
  
@@ -32,7 +32,7 @@ diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
    // Enter the interpreter loop starting at the current pc.
    ADVANCE_AND_DISPATCH(0);
  
-@@ -2040,6 +2048,20 @@
+@@ -2285,6 +2293,20 @@
              goto error;
            }
          }
@@ -53,7 +53,28 @@ diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
        }
  
        MOZ_ASSERT(activation.opMask() == EnableInterruptsPseudoOpcode);
-@@ -4147,6 +4169,22 @@
+@@ -3645,11 +3667,16 @@
+           InvokeState state(cx, args, construct);
+ 
+           bool ftCallForceInterp = false;
+-          if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedJsSites())) {
++          if (FOXTRACE_UNLIKELY(mozilla::foxtrace::HasArmedJsSites() ||
++                                mozilla::foxtrace::HasActiveBreakpoints())) {
+             char ftCallSha[65] = {};
+-            if (mozilla::foxtrace::LookupScriptSourceHash(
+-                    funScript->scriptSource()->id(), ftCallSha) &&
+-                mozilla::foxtrace::ScriptHasActiveProbe(ftCallSha)) {
++            if (mozilla::foxtrace::HasActiveBreakpoints() &&
++                mozilla::foxtrace::gDebugSteppingActive.load(
++                    std::memory_order_relaxed)) {
++              ftCallForceInterp = true;
++            } else if (mozilla::foxtrace::LookupScriptSourceHash(
++                           funScript->scriptSource()->id(), ftCallSha) &&
++                       mozilla::foxtrace::ScriptHasActiveProbe(ftCallSha)) {
+               ftCallForceInterp = true;
+             }
+           }
+@@ -4420,6 +4447,22 @@
      END_CASE(Instanceof)
  
      CASE(Debugger) {

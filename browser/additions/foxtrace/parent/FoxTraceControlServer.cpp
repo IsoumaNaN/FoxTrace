@@ -543,6 +543,34 @@ bool ParseControlRequestJson(std::string_view aJson, uint64_t aExpectedSession,
       if (const JsonVal* b = elem.Get("sample_budget")) {
         (void)b->AsUint32(entry.sample_budget);
       }
+      if (const JsonVal* slotsVal = elem.Get("watch_frame_slots")) {
+        if (slotsVal->type != JsonVal::Type::Array ||
+            slotsVal->arrVal.size() > kMaxWatchFrameSlots) {
+          aErrCode = "invalid_request";
+          aErrMsg = "watch_frame_slots must be array of at most 8 uint16 values";
+          return false;
+        }
+        uint8_t count = 0;
+        for (const auto& slotElem : slotsVal->arrVal) {
+          uint32_t rawSlot = 0;
+          if (!slotElem.AsUint32(rawSlot) || rawSlot > 0xFFFFu) {
+            aErrCode = "invalid_request";
+            aErrMsg = "watch_frame_slots element out of uint16 range";
+            return false;
+          }
+          entry.watch_frame_slots[count++] = static_cast<uint16_t>(rawSlot);
+        }
+        entry.watch_frame_slot_count = count;
+      }
+      if (const JsonVal* stackTopVal = elem.Get("capture_stack_top")) {
+        uint32_t rawTop = 0;
+        if (!stackTopVal->AsUint32(rawTop) || rawTop > kMaxCaptureStackTop) {
+          aErrCode = "invalid_request";
+          aErrMsg = "capture_stack_top must be in 0..=4";
+          return false;
+        }
+        entry.capture_stack_top = static_cast<uint8_t>(rawTop);
+      }
       aOut.armedSites.push_back(entry);
     }
     return true;

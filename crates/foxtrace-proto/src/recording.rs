@@ -109,6 +109,22 @@ pub enum RecordingChunkKind {
     HostReturn = 4,
     MemorySnapshot = 5,
     StreamCheckpoint = 6,
+    CallSiteMonomorphicValue = 7,
+}
+
+impl RecordingChunkKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::ExternalInput => "external_input",
+            Self::WasmFlow => "wasm_flow",
+            Self::HostReturn => "host_return",
+            Self::MemorySnapshot => "memory_snapshot",
+            Self::StreamCheckpoint => "stream_checkpoint",
+            Self::CallSiteMonomorphicValue => "call_site_monomorphic_value",
+        }
+    }
 }
 
 impl TryFrom<u16> for RecordingChunkKind {
@@ -122,6 +138,7 @@ impl TryFrom<u16> for RecordingChunkKind {
             4 => Ok(Self::HostReturn),
             5 => Ok(Self::MemorySnapshot),
             6 => Ok(Self::StreamCheckpoint),
+            7 => Ok(Self::CallSiteMonomorphicValue),
             other => Err(RecordingDecodeError::UnknownChunkKind(other)),
         }
     }
@@ -406,6 +423,8 @@ pub struct RecordingKindCounts {
     pub host_return: u64,
     pub memory_snapshot: u64,
     pub stream_checkpoint: u64,
+    #[serde(default)]
+    pub call_site_monomorphic_value: u64,
 }
 
 impl RecordingKindCounts {
@@ -425,6 +444,10 @@ impl RecordingKindCounts {
             RecordingChunkKind::StreamCheckpoint => {
                 self.stream_checkpoint = self.stream_checkpoint.saturating_add(1);
             }
+            RecordingChunkKind::CallSiteMonomorphicValue => {
+                self.call_site_monomorphic_value =
+                    self.call_site_monomorphic_value.saturating_add(1);
+            }
         }
     }
 
@@ -437,6 +460,9 @@ impl RecordingKindCounts {
         self.stream_checkpoint = self
             .stream_checkpoint
             .saturating_add(other.stream_checkpoint);
+        self.call_site_monomorphic_value = self
+            .call_site_monomorphic_value
+            .saturating_add(other.call_site_monomorphic_value);
     }
 }
 

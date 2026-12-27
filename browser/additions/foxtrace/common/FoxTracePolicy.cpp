@@ -52,6 +52,9 @@ struct LiveArmedSite {
   char script_sha256[65] = {};
   uint32_t bytecode_offset = 0;
   uint32_t remaining_budget = 0;
+  uint16_t watch_frame_slots[kMaxWatchFrameSlots] = {};
+  uint8_t watch_frame_slot_count = 0;
+  uint8_t capture_stack_top = 0;
 };
 
 struct RegisteredWasmInst {
@@ -194,6 +197,23 @@ bool OnLookupScriptHash(uint64_t aKey, char aOutHex[65]) noexcept {
   return aOutHex[0] != '\0';
 }
 
+void RebuildActiveArmedScriptHashesLocked(PolicyRegistry& aReg) {
+  aReg.armedScriptHashes.clear();
+  bool anyActiveJs = false;
+  for (const auto& s : aReg.armedSites) {
+    if (s.remaining_budget == 0u) {
+      continue;
+    }
+    if (s.script_sha256[0] != '\0') {
+      aReg.armedScriptHashes.insert(std::string(s.script_sha256));
+    }
+    if (s.kind == ArmedSiteKind::JsDispatch) {
+      anyActiveJs = true;
+    }
+  }
+  gHasArmedJsSites.store(anyActiveJs, std::memory_order_release);
+}
+
 bool OnMatchArmedSite(ArmedSiteKind aKind, const char* aScriptSha256,
                       uint32_t aBytecodeOffset, uint32_t* aOutSiteId) noexcept {
   if (!aScriptSha256 || aScriptSha256[0] == '\0') {
@@ -212,11 +232,58 @@ bool OnMatchArmedSite(ArmedSiteKind aKind, const char* aScriptSha256,
       continue;
     }
     if (site.remaining_budget == 0u) {
-      return false;
+      continue;
     }
     --site.remaining_budget;
     if (aOutSiteId) {
       *aOutSiteId = site.site_id;
+    }
+    if (site.remaining_budget == 0u) {
+      RebuildActiveArmedScriptHashesLocked(reg);
+    }
+    return true;
+  }
+  return false;
+}
+
+bool OnMatchArmedJsSite(const char* aScriptSha256, uint32_t aBytecodeOffset,
+                        ArmedJsSiteMatch* aOutMatch) noexcept {
+  if (!aScriptSha256 || aScriptSha256[0] == '\0') {
+    return false;
+  }
+  auto& reg = Registry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  for (auto& site : reg.armedSites) {
+    if (site.kind != ArmedSiteKind::JsDispatch) {
+      continue;
+    }
+    if (site.bytecode_offset != aBytecodeOffset && site.bytecode_offset != 0u) {
+      continue;
+    }
+    if (std::strncmp(site.script_sha256, aScriptSha256, 64u) != 0) {
+      continue;
+    }
+    if (site.remaining_budget == 0u) {
+      continue;
+    }
+    --site.remaining_budget;
+    if (aOutMatch) {
+      *aOutMatch = ArmedJsSiteMatch{};
+      aOutMatch->site_id = site.site_id;
+      const uint8_t nSlots = site.watch_frame_slot_count <= kMaxWatchFrameSlots
+                                 ? site.watch_frame_slot_count
+                                 : static_cast<uint8_t>(kMaxWatchFrameSlots);
+      aOutMatch->watch_frame_slot_count = nSlots;
+      for (uint8_t i = 0; i < nSlots; ++i) {
+        aOutMatch->watch_frame_slots[i] = site.watch_frame_slots[i];
+      }
+      aOutMatch->capture_stack_top =
+          site.capture_stack_top <= kMaxCaptureStackTop
+              ? site.capture_stack_top
+              : kMaxCaptureStackTop;
+    }
+    if (site.remaining_budget == 0u) {
+      RebuildActiveArmedScriptHashesLocked(reg);
     }
     return true;
   }
@@ -319,6 +386,7 @@ void InstallPolicyRegistryHooks() noexcept {
       &OnLookupWasmHash, &OnRegisterScriptHash, &OnLookupScriptHash,
       &OnMatchArmedSite, &OnScriptHasActiveProbe, &OnBindPromiseInvocation,
       &OnConsumePromiseInvocation);
+  RegisterSpiderMonkeyWp4RegistryHooks(&OnMatchArmedJsSite);
 }
 
 void UpdateArmedSiteTable(const ArmedSiteEntry* aEntries, size_t aCount,
@@ -342,6 +410,16 @@ void UpdateArmedSiteTable(const ArmedSiteEntry* aEntries, size_t aCount,
       CopySha64(live.script_sha256, in.script_sha256);
       live.bytecode_offset = in.bytecode_offset;
       live.remaining_budget = in.sample_budget > 0 ? in.sample_budget : 1024u;
+      const uint8_t nSlots = in.watch_frame_slot_count <= kMaxWatchFrameSlots
+                                 ? in.watch_frame_slot_count
+                                 : static_cast<uint8_t>(kMaxWatchFrameSlots);
+      live.watch_frame_slot_count = nSlots;
+      for (uint8_t j = 0; j < nSlots; ++j) {
+        live.watch_frame_slots[j] = in.watch_frame_slots[j];
+      }
+      live.capture_stack_top = in.capture_stack_top <= kMaxCaptureStackTop
+                                   ? in.capture_stack_top
+                                   : kMaxCaptureStackTop;
 
       bool updated = false;
       for (auto& existing : reg.armedSites) {
@@ -354,9 +432,6 @@ void UpdateArmedSiteTable(const ArmedSiteEntry* aEntries, size_t aCount,
       if (!updated) {
         reg.armedSites.push_back(live);
       }
-      if (live.script_sha256[0] != '\0') {
-        reg.armedScriptHashes.insert(std::string(live.script_sha256));
-      }
     }
   }
 
@@ -368,6 +443,7 @@ void UpdateArmedSiteTable(const ArmedSiteEntry* aEntries, size_t aCount,
   SetArmedSites(ids.empty() ? nullptr : ids.data(), ids.size());
   gArmedSiteCount.store(static_cast<uint32_t>(reg.armedSites.size()),
                         std::memory_order_release);
+  RebuildActiveArmedScriptHashesLocked(reg);
 }
 
 void ClearArmedSiteTable() noexcept {
@@ -377,6 +453,7 @@ void ClearArmedSiteTable() noexcept {
   reg.armedScriptHashes.clear();
   ClearArmedSites();
   gArmedSiteCount.store(0u, std::memory_order_release);
+  gHasArmedJsSites.store(false, std::memory_order_release);
 }
 
 int32_t ReadRegisteredWasmMemory(const char* aModuleSha256,

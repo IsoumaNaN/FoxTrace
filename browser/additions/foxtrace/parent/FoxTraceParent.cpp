@@ -501,7 +501,16 @@ ControlReplyData FoxTraceParentService::HandleControlRequest(
     const ControlRequestData& aReq) {
   switch (aReq.kind) {
     case ControlCommandKind::UpdateArmedSites: {
-      if (!IsWasmDispatchEnabled()) {
+      // M7 WP4: JsDispatch sites can be hot-armed dynamically without
+      // requiring wasm_dispatch=true at startup; Wasm sites remain gated.
+      bool hasWasmSite = false;
+      for (const auto& s : aReq.armedSites) {
+        if (s.kind != ArmedSiteKind::JsDispatch) {
+          hasWasmSite = true;
+          break;
+        }
+      }
+      if (hasWasmSite && !IsWasmDispatchEnabled()) {
         return ControlReplyData::Err(
             "capability_disabled",
             "wasm_dispatch is not enabled for this session");
@@ -979,6 +988,15 @@ void FoxTraceParent::SendArmedSitesSpecUpdate(
                                strnlen(s.script_sha256, 64u));
     wire.bytecodeOffset() = s.bytecode_offset;
     wire.sampleBudget() = s.sample_budget;
+    const uint8_t nSlots = s.watch_frame_slot_count <= kMaxWatchFrameSlots
+                               ? s.watch_frame_slot_count
+                               : static_cast<uint8_t>(kMaxWatchFrameSlots);
+    if (nSlots > 0) {
+      wire.watchFrameSlots().AppendElements(s.watch_frame_slots, nSlots);
+    }
+    wire.captureStackTop() = s.capture_stack_top <= kMaxCaptureStackTop
+                                 ? s.capture_stack_top
+                                 : kMaxCaptureStackTop;
     arr.AppendElement(std::move(wire));
   }
   if (NS_IsMainThread()) {
@@ -1407,7 +1425,9 @@ mozilla::ipc::IPCResult FoxTraceParent::RecvSubmitArtifactChunk(
 mozilla::ipc::IPCResult FoxTraceParent::RecvSubmitRecordingChunk(
     uint16_t aKind, uint32_t aSiteId, uint64_t aInvocationId,
     uint64_t aMonotonicTimeNs, nsTArray<uint8_t>&& aPayload) {
-  if (aKind < 1u || aKind > 6u ||
+  if (aKind < 1u ||
+      aKind > static_cast<uint16_t>(
+                  RecordingChunkKind::CallSiteMonomorphicValue) ||
       aPayload.Length() > kMaxRecordingChunkBytes) {
     return IPC_OK();
   }

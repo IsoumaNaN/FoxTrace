@@ -105,19 +105,121 @@ diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
  #include <string.h>
  
  #include "foxtrace/FoxTracePolicy.h"
-@@ -512,6 +513,11 @@
+@@ -588,6 +589,85 @@
+                                             &sample);
+ }
+ 
++static void FoxTraceRecordCallStringResult(const InterpreterRegs& aRegs,
++                                           JSScript* aScript) noexcept {
++  if (!aScript || aScript->selfHosted() || aRegs.stackDepth() < 1u) {
++    return;
++  }
++  const JS::Value& retVal = aRegs.sp[-1];
++  if (!retVal.isString()) {
++    return;
++  }
++  JSString* str = retVal.toString();
++  if (!str || !str->isLinear() || str->length() == 0u ||
++      str->length() > 256u) {
++    return;
++  }
++  char ftSha[65] = {};
++  if (!mozilla::foxtrace::LookupScriptSourceHash(
++          aScript->scriptSource()->id(), ftSha)) {
++    return;
++  }
++  char utf8Buf[256];
++  size_t outPos = 0;
++  {
++    JS::AutoCheckCannotGC nogc;
++    JSLinearString& lin = str->asLinear();
++    const size_t n = lin.length();
++    if (lin.hasLatin1Chars()) {
++      const JS::Latin1Char* chars = lin.latin1Chars(nogc);
++      for (size_t i = 0; i < n; ++i) {
++        const uint8_t ch = chars[i];
++        if (ch < 0x80u) {
++          if (outPos + 1u > sizeof(utf8Buf)) {
++            return;
++          }
++          utf8Buf[outPos++] = static_cast<char>(ch);
++        } else {
++          if (outPos + 2u > sizeof(utf8Buf)) {
++            return;
++          }
++          utf8Buf[outPos++] = static_cast<char>(0xC0u | (ch >> 6u));
++          utf8Buf[outPos++] = static_cast<char>(0x80u | (ch & 0x3Fu));
++        }
++      }
++    } else {
++      const char16_t* chars = lin.twoByteChars(nogc);
++      for (size_t i = 0; i < n; ++i) {
++        const uint16_t ch = static_cast<uint16_t>(chars[i]);
++        if (ch < 0x80u) {
++          if (outPos + 1u > sizeof(utf8Buf)) {
++            return;
++          }
++          utf8Buf[outPos++] = static_cast<char>(ch);
++        } else if (ch < 0x800u) {
++          if (outPos + 2u > sizeof(utf8Buf)) {
++            return;
++          }
++          utf8Buf[outPos++] = static_cast<char>(0xC0u | (ch >> 6u));
++          utf8Buf[outPos++] = static_cast<char>(0x80u | (ch & 0x3Fu));
++        } else if (ch >= 0xD800u && ch <= 0xDFFFu) {
++          return;
++        } else {
++          if (outPos + 3u > sizeof(utf8Buf)) {
++            return;
++          }
++          utf8Buf[outPos++] = static_cast<char>(0xE0u | (ch >> 12u));
++          utf8Buf[outPos++] = static_cast<char>(0x80u | ((ch >> 6u) & 0x3Fu));
++          utf8Buf[outPos++] = static_cast<char>(0x80u | (ch & 0x3Fu));
++        }
++      }
++    }
++  }
++  if (outPos == 0u) {
++    return;
++  }
++  const uint32_t pcOff = static_cast<uint32_t>(aScript->pcToOffset(aRegs.pc));
++  mozilla::foxtrace::NotifyMonomorphicCallValue(
++      ftSha, aScript->filename(), pcOff, utf8Buf,
++      static_cast<uint32_t>(outPos));
++}
++
+ static void AssertExceptionResult(JSContext* cx) {
+   // If this assertion fails, a JSNative or code in the VM returned false
+   // without throwing an exception or calling JS::ReportUncatchableException.
+@@ -677,6 +757,11 @@
+         mozilla::foxtrace::ScriptHasActiveProbe(ftSha)) {
        ftForceInterp = true;
      }
-   }
++  }
 +  if (FOXTRACE_UNLIKELY(
 +          mozilla::foxtrace::ActiveRecordingMode() ==
 +          mozilla::foxtrace::RecordingMode::Complete)) {
 +    ftForceInterp = true;
-+  }
+   }
    jit::EnterJitStatus status =
        ftForceInterp ? jit::EnterJitStatus::NotEntered
-                     : jit::MaybeEnterJit(cx, state);
-@@ -2281,6 +2287,17 @@
+@@ -2430,6 +2515,15 @@
+             ADVANCE_AND_DISPATCH(JSOpLength_Resume);
+           }
+ 
++          if (FOXTRACE_UNLIKELY(
++                  mozilla::foxtrace::ActiveRecordingMode() ==
++                      mozilla::foxtrace::RecordingMode::Complete &&
++                  mozilla::foxtrace::CanEmitMonomorphicCallChunk())) {
++            const JSOp ftRetOp = JSOp(*REGS.pc);
++            if (ftRetOp == JSOp::Call || ftRetOp == JSOp::CallContent) {
++              FoxTraceRecordCallStringResult(REGS, script);
++            }
++          }
+           MOZ_ASSERT(GetBytecodeLength(REGS.pc) == JSOpLength_Call);
+           ADVANCE_AND_DISPATCH(JSOpLength_Call);
+         }
+@@ -2453,6 +2547,17 @@
      CASE(JumpIfFalse) {
        bool cond = ToBoolean(REGS.stackHandleAt(-1));
        REGS.sp--;
@@ -135,7 +237,7 @@ diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
        if (!cond) {
          BRANCH(GET_JUMP_OFFSET(REGS.pc));
        }
-@@ -2290,6 +2307,17 @@
+@@ -2462,6 +2567,17 @@
      CASE(JumpIfTrue) {
        bool cond = ToBoolean(REGS.stackHandleAt(-1));
        REGS.sp--;
@@ -153,6 +255,33 @@ diff --git a/js/src/vm/Interpreter.cpp b/js/src/vm/Interpreter.cpp
        if (cond) {
          BRANCH(GET_JUMP_OFFSET(REGS.pc));
        }
+@@ -3487,6 +3603,14 @@
+         }
+         Value* newsp = args.spAfterCall();
+         REGS.sp = newsp;
++        if (!construct && !ignoresReturnValue &&
++            (op == JSOp::Call || op == JSOp::CallContent) &&
++            FOXTRACE_UNLIKELY(
++                mozilla::foxtrace::ActiveRecordingMode() ==
++                    mozilla::foxtrace::RecordingMode::Complete &&
++                mozilla::foxtrace::CanEmitMonomorphicCallChunk())) {
++          FoxTraceRecordCallStringResult(REGS, script);
++        }
+         ADVANCE_AND_DISPATCH(JSOpLength_Call);
+       }
+ 
+@@ -3528,6 +3652,11 @@
+                 mozilla::foxtrace::ScriptHasActiveProbe(ftCallSha)) {
+               ftCallForceInterp = true;
+             }
++          }
++          if (FOXTRACE_UNLIKELY(
++                  mozilla::foxtrace::ActiveRecordingMode() ==
++                  mozilla::foxtrace::RecordingMode::Complete)) {
++            ftCallForceInterp = true;
+           }
+           jit::EnterJitStatus status =
+               ftCallForceInterp ? jit::EnterJitStatus::NotEntered
 diff --git a/js/src/wasm/WasmInstance.cpp b/js/src/wasm/WasmInstance.cpp
 --- a/js/src/wasm/WasmInstance.cpp
 +++ b/js/src/wasm/WasmInstance.cpp

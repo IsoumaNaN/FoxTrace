@@ -22,8 +22,9 @@ pub use control::{
     accept_control_hello, is_exact_http_origin, is_valid_sha256_hex, read_control_frame,
     write_control_frame, ArmedSiteKind, ArmedSiteSpec, ControlCommand, ControlError,
     ControlErrorCode, ControlRequest, ControlResponse, DebuggerAction, CONTROL_SCHEMA_V1,
-    MAX_ARMED_SITES, MAX_CONSOLE_EXPR_BYTES, MAX_CONTROL_FRAME_BYTES, MAX_DEBUGGER_STACK_FRAMES,
-    MAX_DOC_START_SCRIPT_BYTES, MAX_WASM_MEMORY_READ_BYTES,
+    MAX_ARMED_SITES, MAX_CAPTURE_STACK_TOP, MAX_CONSOLE_EXPR_BYTES, MAX_CONTROL_FRAME_BYTES,
+    MAX_DEBUGGER_STACK_FRAMES, MAX_DOC_START_SCRIPT_BYTES, MAX_WASM_MEMORY_READ_BYTES,
+    MAX_WATCH_FRAME_SLOTS,
 };
 #[cfg(windows)]
 pub use control::ControlClient;

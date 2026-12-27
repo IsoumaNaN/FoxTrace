@@ -635,6 +635,8 @@ async fn control_request_validation_and_frame_bounds() -> Result<(), Box<dyn Err
                 script_sha256: sha.clone(),
                 bytecode_offset: 64,
                 sample_budget: 256,
+                watch_frame_slots: Vec::new(),
+                capture_stack_top: 0,
             }],
             replace: true,
         },
@@ -696,6 +698,8 @@ async fn control_request_validation_and_frame_bounds() -> Result<(), Box<dyn Err
                 script_sha256: sha.clone(),
                 bytecode_offset: 0,
                 sample_budget: 10,
+                watch_frame_slots: Vec::new(),
+                capture_stack_top: 0,
             }],
             replace: false,
         },
@@ -791,6 +795,8 @@ async fn windows_control_pipe_roundtrip_and_wrong_token_refusal() -> Result<(), 
                     script_sha256: sha.clone(),
                     bytecode_offset: 12,
                     sample_budget: 64,
+                    watch_frame_slots: vec![0, 1],
+                    capture_stack_top: 2,
                 }],
                 replace: true,
             },
@@ -878,5 +884,165 @@ async fn windows_control_pipe_roundtrip_and_wrong_token_refusal() -> Result<(), 
     let mut probe = [0u8; 4];
     assert!(bad_client.read_exact(&mut probe).await.is_err());
     assert!(!bad_task.await??);
+    Ok(())
+}
+
+#[test]
+fn m7_wp4_event_recording_and_armed_site_compat_roundtrips() -> Result<(), Box<dyn Error>> {
+    use foxtrace_proto::control::{
+        ArmedSiteKind, ArmedSiteSpec, ControlCommand, ControlRequest, MAX_CAPTURE_STACK_TOP,
+        MAX_WATCH_FRAME_SLOTS,
+    };
+    use foxtrace_proto::recording::{
+        RecordingChunkHeader, RecordingChunkKind, RecordingKindCounts,
+    };
+
+    // 1. New EventType variants (46 & 47): binary EventRecord + StoredEvent + serde snake_case.
+    for (raw, expected, name, cat) in [
+        (
+            46u16,
+            EventType::SelfReflectionProbe,
+            "self_reflection_probe",
+            EventCategory::Runtime,
+        ),
+        (
+            47u16,
+            EventType::DynamicCodeEvaluated,
+            "dynamic_code_evaluated",
+            EventCategory::Vm,
+        ),
+    ] {
+        assert_eq!(EventType::try_from(raw)?, expected);
+        assert_eq!(expected.as_str(), name);
+        assert_eq!(serde_json::to_string(&expected)?, format!("\"{name}\""));
+
+        let mut rec = EventRecord::default();
+        rec.header.category = cat as u16;
+        rec.header.event_type = raw;
+        rec.header.session_id = 0x7777;
+        rec.header.sequence_number = u64::from(raw);
+        rec.set_inline_utf8(r#"{"probe":"synthetic"}"#);
+        let bytes = rec.to_bytes();
+        let decoded = EventRecord::from_bytes(&bytes);
+        assert_eq!(decoded.validate()?, (cat, expected));
+        let stored = StoredEvent::from_record(&decoded)?;
+        assert_eq!(stored.event_type, expected);
+        assert_eq!(stored.category, cat);
+    }
+
+    // 2. RecordingChunkKind::CallSiteMonomorphicValue (7) + legacy RecordingKindCounts compat.
+    assert_eq!(
+        RecordingChunkKind::try_from(7u16)?,
+        RecordingChunkKind::CallSiteMonomorphicValue
+    );
+    assert_eq!(
+        RecordingChunkKind::CallSiteMonomorphicValue.as_str(),
+        "call_site_monomorphic_value"
+    );
+    assert_eq!(
+        serde_json::to_string(&RecordingChunkKind::CallSiteMonomorphicValue)?,
+        "\"call_site_monomorphic_value\""
+    );
+    let ch = RecordingChunkHeader::new(
+        RecordingChunkKind::CallSiteMonomorphicValue,
+        64,
+        10,
+        1_000_000,
+        99,
+        128,
+    );
+    let ch_roundtrip = RecordingChunkHeader::from_bytes(&ch.to_bytes());
+    assert_eq!(ch_roundtrip, ch);
+    assert_eq!(
+        ch_roundtrip.validate()?,
+        RecordingChunkKind::CallSiteMonomorphicValue
+    );
+
+    let legacy_counts_json = r#"{
+        "branch": 5,
+        "external_input": 2,
+        "wasm_flow": 1,
+        "host_return": 0,
+        "memory_snapshot": 0,
+        "stream_checkpoint": 1
+    }"#;
+    let mut counts: RecordingKindCounts = serde_json::from_str(legacy_counts_json)?;
+    assert_eq!(counts.call_site_monomorphic_value, 0);
+    counts.record(RecordingChunkKind::CallSiteMonomorphicValue);
+    assert_eq!(counts.call_site_monomorphic_value, 1);
+    let mut other = RecordingKindCounts::default();
+    other.record(RecordingChunkKind::CallSiteMonomorphicValue);
+    counts.add_assign(&other);
+    assert_eq!(counts.call_site_monomorphic_value, 2);
+
+    // 3. ArmedSiteSpec backward-compatible JSON + watch_frame_slots / capture_stack_top bounds.
+    let sha = "c".repeat(64);
+    let legacy_site_json = format!(
+        r#"{{"site_id":3,"kind":"js_dispatch","script_sha256":"{sha}","bytecode_offset":48}}"#
+    );
+    let legacy_site: ArmedSiteSpec = serde_json::from_str(&legacy_site_json)?;
+    assert_eq!(legacy_site.sample_budget, 1_024);
+    assert!(legacy_site.watch_frame_slots.is_empty());
+    assert_eq!(legacy_site.capture_stack_top, 0);
+
+    let max_ok = ControlRequest::new(
+        101,
+        55,
+        ControlCommand::UpdateArmedSites {
+            sites: vec![ArmedSiteSpec {
+                site_id: 4,
+                kind: ArmedSiteKind::JsDispatch,
+                script_sha256: sha.clone(),
+                bytecode_offset: 64,
+                sample_budget: 128,
+                watch_frame_slots: (0..MAX_WATCH_FRAME_SLOTS as u16).collect(),
+                capture_stack_top: MAX_CAPTURE_STACK_TOP,
+            }],
+            replace: true,
+        },
+    );
+    max_ok.validate(55)?;
+    let encoded_req = serde_json::to_string(&max_ok)?;
+    let decoded_req: ControlRequest = serde_json::from_str(&encoded_req)?;
+    assert_eq!(decoded_req, max_ok);
+
+    // Reject watch_frame_slots.len() > 8
+    let too_many_slots = ControlRequest::new(
+        102,
+        55,
+        ControlCommand::UpdateArmedSites {
+            sites: vec![ArmedSiteSpec {
+                site_id: 4,
+                kind: ArmedSiteKind::JsDispatch,
+                script_sha256: sha.clone(),
+                bytecode_offset: 64,
+                sample_budget: 128,
+                watch_frame_slots: (0..=(MAX_WATCH_FRAME_SLOTS as u16)).collect(),
+                capture_stack_top: 0,
+            }],
+            replace: false,
+        },
+    );
+    assert!(too_many_slots.validate(55).is_err());
+
+    // Reject capture_stack_top > 4
+    let too_deep_stack = ControlRequest::new(
+        103,
+        55,
+        ControlCommand::UpdateArmedSites {
+            sites: vec![ArmedSiteSpec {
+                site_id: 4,
+                kind: ArmedSiteKind::JsDispatch,
+                script_sha256: sha,
+                bytecode_offset: 64,
+                sample_budget: 128,
+                watch_frame_slots: vec![0],
+                capture_stack_top: MAX_CAPTURE_STACK_TOP + 1,
+            }],
+            replace: false,
+        },
+    );
+    assert!(too_deep_stack.validate(55).is_err());
+
     Ok(())
 }

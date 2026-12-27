@@ -37,6 +37,9 @@ inline constexpr size_t kFirstHitWords = kMaxFirstHitSites / 64u;
 
 inline constexpr uint32_t kMaxArmedSites = 2048u;
 inline constexpr size_t kArmedSiteWords = kMaxArmedSites / 64u;
+inline constexpr size_t kMaxWatchFrameSlots = 8u;
+inline constexpr uint8_t kMaxCaptureStackTop = 4u;
+inline constexpr uint32_t kMaxMonomorphicCallChunks = 8192u;
 
 // Site ID partitioning across the 2048-bit first-hit bitmask:
 //   0          : unassigned / dynamic
@@ -82,6 +85,8 @@ alignas(64) inline std::atomic<uint64_t> gArmedSites[kArmedSiteWords];
 alignas(64) inline std::atomic<uint16_t> gRecordingMode{
     static_cast<uint16_t>(RecordingMode::Off)};
 alignas(64) inline std::atomic<uint32_t> gArmedSiteCount{0};
+alignas(64) inline std::atomic<bool> gHasArmedJsSites{false};
+alignas(64) inline std::atomic<uint32_t> gMonomorphicCallChunkCount{0};
 alignas(64) inline std::atomic<uint32_t> gDocumentStartCount{0};
 alignas(64) inline std::atomic<uint32_t> gActiveBreakpointCount{0};
 alignas(64) inline std::atomic<bool> gDebugSteppingActive{false};
@@ -121,6 +126,50 @@ struct ArmedSiteEntry {
   char script_sha256[65] = {};
   uint32_t bytecode_offset = 0;
   uint32_t sample_budget = 1024u;
+  uint16_t watch_frame_slots[kMaxWatchFrameSlots] = {};
+  uint8_t watch_frame_slot_count = 0;
+  uint8_t capture_stack_top = 0;
+};
+
+struct ArmedJsSiteMatch {
+  uint32_t site_id = 0;
+  uint16_t watch_frame_slots[kMaxWatchFrameSlots] = {};
+  uint8_t watch_frame_slot_count = 0;
+  uint8_t capture_stack_top = 0;
+};
+
+enum class JsValueTag : uint8_t {
+  Missing = 0,
+  Undefined = 1,
+  Null = 2,
+  Boolean = 3,
+  Int32 = 4,
+  Double = 5,
+  String = 6,
+  Object = 7,
+  BigInt = 8,
+  Symbol = 9,
+  Magic = 10,
+};
+
+struct JsObservedValue {
+  JsValueTag tag = JsValueTag::Missing;
+  uint8_t str_len = 0;
+  uint16_t slot_index = 0;
+  int32_t int_val = 0;
+  double double_val = 0.0;
+  char str_preview[32] = {};
+};
+
+struct JsDispatchSample {
+  uint32_t site_id = 0;
+  uint32_t bytecode_offset = 0;
+  int32_t discriminant = 0;
+  bool has_discriminant = false;
+  uint8_t local_count = 0;
+  uint8_t stack_count = 0;
+  JsObservedValue locals[kMaxWatchFrameSlots] = {};
+  JsObservedValue stack[kMaxCaptureStackTop] = {};
 };
 
 using JsRuntimeSiteHook = void (*)(EventCategory aCategory, EventType aType,
@@ -177,6 +226,26 @@ using BindPromiseInvocationHook = void (*)(uint64_t aReactionKey,
                                            uint64_t aInvocationId) noexcept;
 using ConsumePromiseInvocationHook = uint64_t (*)(uint64_t aReactionKey) noexcept;
 
+// M7 WP4 SpiderMonkey extension hooks (header-only atomic function pointers).
+using JsDispatchSampleHook = void (*)(const char* aScriptSha256,
+                                      const char* aUrl,
+                                      const JsDispatchSample* aSample) noexcept;
+using SelfReflectionProbeHook = void (*)(
+    uint8_t aProbeKind, const char* aTargetSha256, uint32_t aTargetStart,
+    uint32_t aTargetEnd, const char* aCallerSha256, uint32_t aCallerOffset,
+    bool aHasNewlines, const char* aTargetName,
+    const char* aCallerUrl) noexcept;
+using DynamicCodeEvaluatedHook = void (*)(
+    const char* aChildSha256, const char* aParentSha256, uint32_t aParentOffset,
+    bool aIsIndirectEval, const char* aIntroKind,
+    const char* aParentUrl) noexcept;
+using MonomorphicCallValueHook = void (*)(
+    const char* aScriptSha256, const char* aUrl, uint32_t aBytecodeOffset,
+    const char* aUtf8Value, uint32_t aValueLen) noexcept;
+using MatchArmedJsSiteHook = bool (*)(const char* aScriptSha256,
+                                      uint32_t aBytecodeOffset,
+                                      ArmedJsSiteMatch* aOutMatch) noexcept;
+
 inline std::atomic<JsRuntimeSiteHook> gJsRuntimeSiteHook{nullptr};
 inline std::atomic<JsScriptCompiledHook> gJsScriptCompiledHook{nullptr};
 inline std::atomic<WasmModuleCompiledHook> gWasmModuleCompiledHook{nullptr};
@@ -199,6 +268,11 @@ inline std::atomic<BindPromiseInvocationHook> gBindPromiseInvocationHook{
     nullptr};
 inline std::atomic<ConsumePromiseInvocationHook> gConsumePromiseInvocationHook{
     nullptr};
+inline std::atomic<JsDispatchSampleHook> gJsDispatchSampleHook{nullptr};
+inline std::atomic<SelfReflectionProbeHook> gSelfReflectionProbeHook{nullptr};
+inline std::atomic<DynamicCodeEvaluatedHook> gDynamicCodeEvaluatedHook{nullptr};
+inline std::atomic<MonomorphicCallValueHook> gMonomorphicCallValueHook{nullptr};
+inline std::atomic<MatchArmedJsSiteHook> gMatchArmedJsSiteHook{nullptr};
 
 inline void RegisterSpiderMonkeyHooks(
     JsRuntimeSiteHook aSiteHook, JsScriptCompiledHook aScriptHook,
@@ -238,6 +312,21 @@ inline void RegisterSpiderMonkeyRegistryHooks(
   gBindPromiseInvocationHook.store(aBindPromise, std::memory_order_release);
   gConsumePromiseInvocationHook.store(aConsumePromise,
                                       std::memory_order_release);
+}
+
+inline void RegisterSpiderMonkeyWp4Hooks(
+    JsDispatchSampleHook aJsSample, SelfReflectionProbeHook aSelfReflect,
+    DynamicCodeEvaluatedHook aDynCode,
+    MonomorphicCallValueHook aMonoCall) noexcept {
+  gJsDispatchSampleHook.store(aJsSample, std::memory_order_release);
+  gSelfReflectionProbeHook.store(aSelfReflect, std::memory_order_release);
+  gDynamicCodeEvaluatedHook.store(aDynCode, std::memory_order_release);
+  gMonomorphicCallValueHook.store(aMonoCall, std::memory_order_release);
+}
+
+inline void RegisterSpiderMonkeyWp4RegistryHooks(
+    MatchArmedJsSiteHook aMatchJsSite) noexcept {
+  gMatchArmedJsSiteHook.store(aMatchJsSite, std::memory_order_release);
 }
 
 inline void NotifyJsRuntimeSite(EventCategory aCategory, EventType aType,
@@ -403,6 +492,56 @@ inline uint64_t ConsumePromiseInvocation(const void* aReactionPtr) noexcept {
   return 0;
 }
 
+inline void NotifyJsDispatchSample(const char* aScriptSha256, const char* aUrl,
+                                   const JsDispatchSample* aSample) noexcept {
+  if (!aSample) {
+    return;
+  }
+  if (auto hook = gJsDispatchSampleHook.load(std::memory_order_acquire)) {
+    hook(aScriptSha256, aUrl, aSample);
+  }
+}
+
+inline void NotifySelfReflectionProbe(
+    uint8_t aProbeKind, const char* aTargetSha256, uint32_t aTargetStart,
+    uint32_t aTargetEnd, const char* aCallerSha256, uint32_t aCallerOffset,
+    bool aHasNewlines, const char* aTargetName,
+    const char* aCallerUrl) noexcept {
+  if (auto hook = gSelfReflectionProbeHook.load(std::memory_order_acquire)) {
+    hook(aProbeKind, aTargetSha256, aTargetStart, aTargetEnd, aCallerSha256,
+         aCallerOffset, aHasNewlines, aTargetName, aCallerUrl);
+  }
+}
+
+inline void NotifyDynamicCodeEvaluated(
+    const char* aChildSha256, const char* aParentSha256, uint32_t aParentOffset,
+    bool aIsIndirectEval, const char* aIntroKind,
+    const char* aParentUrl) noexcept {
+  if (auto hook = gDynamicCodeEvaluatedHook.load(std::memory_order_acquire)) {
+    hook(aChildSha256, aParentSha256, aParentOffset, aIsIndirectEval,
+         aIntroKind, aParentUrl);
+  }
+}
+
+inline void NotifyMonomorphicCallValue(const char* aScriptSha256,
+                                       const char* aUrl,
+                                       uint32_t aBytecodeOffset,
+                                       const char* aUtf8Value,
+                                       uint32_t aValueLen) noexcept {
+  if (auto hook = gMonomorphicCallValueHook.load(std::memory_order_acquire)) {
+    hook(aScriptSha256, aUrl, aBytecodeOffset, aUtf8Value, aValueLen);
+  }
+}
+
+inline bool MatchArmedJsSite(const char* aScriptSha256,
+                             uint32_t aBytecodeOffset,
+                             ArmedJsSiteMatch* aOutMatch) noexcept {
+  if (auto hook = gMatchArmedJsSiteHook.load(std::memory_order_acquire)) {
+    return hook(aScriptSha256, aBytecodeOffset, aOutMatch);
+  }
+  return false;
+}
+
 [[nodiscard]] inline uint64_t CurrentInvocationId() noexcept {
   return tCurrentInvocationId;
 }
@@ -536,12 +675,25 @@ template <EventCategory Category, uint32_t SiteId>
 }
 
 inline void SetRecordingMode(RecordingMode aMode) noexcept {
+  if (aMode != RecordingMode::Complete) {
+    gMonomorphicCallChunkCount.store(0u, std::memory_order_relaxed);
+  }
   gRecordingMode.store(static_cast<uint16_t>(aMode), std::memory_order_release);
 }
 
 [[nodiscard]] inline bool HasArmedSites() noexcept {
   return FOXTRACE_UNLIKELY(gArmedSiteCount.load(std::memory_order_relaxed) !=
                            0);
+}
+
+[[nodiscard]] inline bool HasArmedJsSites() noexcept {
+  return FOXTRACE_UNLIKELY(gHasArmedJsSites.load(std::memory_order_relaxed));
+}
+
+[[nodiscard]] inline bool CanEmitMonomorphicCallChunk() noexcept {
+  return FOXTRACE_UNLIKELY(
+      gMonomorphicCallChunkCount.load(std::memory_order_relaxed) <
+      kMaxMonomorphicCallChunks);
 }
 
 [[nodiscard]] inline bool HasDocumentStartScripts() noexcept {
@@ -599,6 +751,8 @@ inline void DisableCaptureImmediately() noexcept {
   gPolicyFlags.store(PolicyFlags::kNone, std::memory_order_release);
   gRecordingMode.store(static_cast<uint16_t>(RecordingMode::Off),
                        std::memory_order_release);
+  gHasArmedJsSites.store(false, std::memory_order_release);
+  gMonomorphicCallChunkCount.store(0u, std::memory_order_relaxed);
 }
 
 // Out-of-line registry helpers implemented in FoxTracePolicy.cpp (used by
@@ -640,6 +794,7 @@ inline void ApplySessionPolicy(const SessionPolicy& aPolicy,
   gPolicyFlags.store(aPolicy.flags, std::memory_order_relaxed);
   if (aResetFirstHit || prevSession != aPolicy.session_id) {
     ResetFirstHitSites();
+    gMonomorphicCallChunkCount.store(0u, std::memory_order_relaxed);
   }
   gActiveCategoryMask.store(aPolicy.active_category_mask,
                             std::memory_order_release);

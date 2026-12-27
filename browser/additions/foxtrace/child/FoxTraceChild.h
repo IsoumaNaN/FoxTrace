@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "mozilla/RefPtr.h"
@@ -55,6 +56,8 @@ class FoxTraceChild final : public PFoxTraceChild {
   static constexpr size_t kMaxBreakpoints = 256u;
   static constexpr size_t kMaxInternedUrlArtifacts = 4096u;
   static constexpr size_t kMaxInternedUrlBytes = 4096u;
+  static constexpr size_t kMaxWp4DedupEntries = 2048u;
+  static constexpr size_t kMaxMonomorphicSites = 4096u;
 
   FoxTraceChild();
 
@@ -155,6 +158,27 @@ class FoxTraceChild final : public PFoxTraceChild {
                              uint32_t aColumn,
                              bool aIsDebuggerStmt) noexcept;
 
+  // M7 WP4: Enriched JS dispatch observation (locals + operand stack),
+  // self-reflection probes (fn.toString / Error.stack), dynamic code lineage
+  // (eval / new Function), and Complete-mode monomorphic call-site chunks.
+  void EmitJsDispatchSample(const char* aScriptSha256, const char* aUrl,
+                            const JsDispatchSample& aSample) noexcept;
+  void EmitSelfReflectionProbe(uint8_t aProbeKind, const char* aTargetSha256,
+                               uint32_t aTargetStart, uint32_t aTargetEnd,
+                               const char* aCallerSha256,
+                               uint32_t aCallerOffset, bool aHasNewlines,
+                               const char* aTargetName,
+                               const char* aCallerUrl) noexcept;
+  void EmitDynamicCodeEvaluated(const char* aChildSha256,
+                                const char* aParentSha256,
+                                uint32_t aParentOffset, bool aIsIndirectEval,
+                                const char* aIntroKind,
+                                const char* aParentUrl) noexcept;
+  void RecordMonomorphicCallValue(const char* aScriptSha256, const char* aUrl,
+                                  uint32_t aBytecodeOffset,
+                                  const char* aUtf8Value,
+                                  uint32_t aValueLen) noexcept;
+
   // IPDL parent -> child handlers.
   mozilla::ipc::IPCResult RecvUpdateSessionPolicy(
       const FoxTracePolicyUpdate& aPolicy);
@@ -239,6 +263,16 @@ class FoxTraceChild final : public PFoxTraceChild {
   // Bounded per-process script URL -> artifact_id interning cache.
   std::mutex mInternedUrlMutex;
   std::unordered_map<std::string, uint64_t> mInternedUrlArtifacts;
+
+  // M7 WP4 bounded dedup/monomorphic caches (cleared on session switch & destroy).
+  struct MonomorphicSiteState {
+    std::string firstValue;
+    bool polymorphic = false;
+  };
+  std::mutex mWp4ProbeMutex;
+  std::unordered_set<std::string> mSeenSelfReflectionKeys;
+  std::unordered_set<std::string> mSeenDynamicCodeKeys;
+  std::unordered_map<std::string, MonomorphicSiteState> mMonomorphicCallSites;
 
   // M3 exact-origin document-start scripts (protected by mDocStartMutex).
   std::mutex mDocStartMutex;

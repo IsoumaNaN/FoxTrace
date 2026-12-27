@@ -47,6 +47,8 @@ struct FoxTraceArmedSite {
   nsCString scriptSha256;
   uint32_t bytecodeOffset;
   uint32_t sampleBudget;
+  uint16_t[] watchFrameSlots;
+  uint8_t captureStackTop;
 };
 
 async protocol PFoxTrace

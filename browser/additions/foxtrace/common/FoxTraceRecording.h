@@ -51,6 +51,7 @@ enum class RecordingChunkKind : uint16_t {
   HostReturn = 4,
   MemorySnapshot = 5,
   StreamCheckpoint = 6,
+  CallSiteMonomorphicValue = 7,
 };
 
 struct alignas(8) RecordingFileHeader {

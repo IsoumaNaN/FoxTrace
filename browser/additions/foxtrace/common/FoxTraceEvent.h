@@ -103,6 +103,8 @@ enum class EventType : uint16_t {
   JsInvocationStart = 43,
   JsInvocationSettle = 44,
   JsInvocationRequest = 45,
+  SelfReflectionProbe = 46,
+  DynamicCodeEvaluated = 47,
   Gap = 50,
   BrokerRefusal = 51,
   CaptureStreamEnd = 52,

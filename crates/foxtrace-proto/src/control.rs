@@ -22,6 +22,10 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_WASM_MEMORY_READ_BYTES: u32 = 1024 * 1024;
 /// Maximum number of armed JS/Wasm dispatch sites (matches 2048-bit C++ `gArmedSites`).
 pub const MAX_ARMED_SITES: usize = 2048;
+/// Maximum number of SpiderMonkey local/arg frame slots watched per armed site.
+pub const MAX_WATCH_FRAME_SLOTS: usize = 8;
+/// Maximum number of top operand stack values captured per armed site.
+pub const MAX_CAPTURE_STACK_TOP: u8 = 4;
 /// Maximum console expression byte length (1 MiB).
 pub const MAX_CONSOLE_EXPR_BYTES: usize = 1024 * 1024;
 /// Maximum document-start script byte length (2 MiB).
@@ -85,6 +89,12 @@ pub struct ArmedSiteSpec {
     pub bytecode_offset: u32,
     #[serde(default = "default_sample_budget")]
     pub sample_budget: u32,
+    /// Optional SpiderMonkey local/arg frame slot indices to snapshot at each hit (`<= 8`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_frame_slots: Vec<u16>,
+    /// Capture top N operand stack values at `bytecode_offset` (`0..=4`).
+    #[serde(default)]
+    pub capture_stack_top: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -237,6 +247,18 @@ impl ControlRequest {
                         return Err(ControlError::Validation(format!(
                             "invalid script_sha256 '{}'",
                             site.script_sha256
+                        )));
+                    }
+                    if site.watch_frame_slots.len() > MAX_WATCH_FRAME_SLOTS {
+                        return Err(ControlError::Validation(format!(
+                            "watch_frame_slots length {} exceeds max {MAX_WATCH_FRAME_SLOTS}",
+                            site.watch_frame_slots.len()
+                        )));
+                    }
+                    if site.capture_stack_top > MAX_CAPTURE_STACK_TOP {
+                        return Err(ControlError::Validation(format!(
+                            "capture_stack_top {} exceeds max {MAX_CAPTURE_STACK_TOP}",
+                            site.capture_stack_top
                         )));
                     }
                 }

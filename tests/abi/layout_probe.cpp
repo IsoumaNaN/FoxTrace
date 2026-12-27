@@ -378,6 +378,73 @@ int RunSelfTests() {
               workerInstId, 0, 0, 4, xOut, &xTotal) == 1,
           "cross-thread wasm memory read must skip non-owned thread instance");
     NotifyUnregisterWasmInstance(fakeInst);
+
+    // 5. M7 WP4: new wire enum values, gHasArmedJsSites hot-arming, and
+    //    MatchArmedJsSite slot/stack snapshot configuration + budget clearing.
+    check(static_cast<uint16_t>(EventType::SelfReflectionProbe) == 46u,
+          "EventType::SelfReflectionProbe must be 46");
+    check(static_cast<uint16_t>(EventType::DynamicCodeEvaluated) == 47u,
+          "EventType::DynamicCodeEvaluated must be 47");
+    check(static_cast<uint16_t>(RecordingChunkKind::CallSiteMonomorphicValue) ==
+              7u,
+          "RecordingChunkKind::CallSiteMonomorphicValue must be 7");
+
+    ClearArmedSiteTable();
+    check(!HasArmedJsSites(), "HasArmedJsSites must start false");
+
+    ArmedSiteEntry jsSite{};
+    jsSite.site_id = 21u;
+    jsSite.kind = ArmedSiteKind::JsDispatch;
+    std::memcpy(jsSite.script_sha256, hexAbc, 65u);
+    jsSite.bytecode_offset = 64u;
+    jsSite.sample_budget = 2u;
+    jsSite.watch_frame_slots[0] = 0u;
+    jsSite.watch_frame_slots[1] = 3u;
+    jsSite.watch_frame_slot_count = 2u;
+    jsSite.capture_stack_top = 2u;
+    UpdateArmedSiteTable(&jsSite, 1u, true);
+    check(HasArmedJsSites(), "HasArmedJsSites must be true after JS arm");
+
+    ArmedJsSiteMatch jsMatch{};
+    check(MatchArmedJsSite(hexAbc, 64u, &jsMatch) && jsMatch.site_id == 21u &&
+              jsMatch.watch_frame_slot_count == 2u &&
+              jsMatch.watch_frame_slots[0] == 0u &&
+              jsMatch.watch_frame_slots[1] == 3u &&
+              jsMatch.capture_stack_top == 2u,
+          "first MatchArmedJsSite must return exact slot/stack config");
+    check(HasArmedJsSites(), "HasArmedJsSites must remain true with budget 1");
+    check(ScriptHasActiveProbe(hexAbc),
+          "ScriptHasActiveProbe must be true while budget > 0");
+    check(MatchArmedJsSite(hexAbc, 64u, &jsMatch) && jsMatch.site_id == 21u,
+          "second MatchArmedJsSite must succeed");
+    check(!HasArmedJsSites(),
+          "HasArmedJsSites must auto-clear once JS site budgets exhaust");
+    check(!ScriptHasActiveProbe(hexAbc),
+          "ScriptHasActiveProbe must clear once budgets exhaust");
+    check(!MatchArmedJsSite(hexAbc, 64u, &jsMatch),
+          "third MatchArmedJsSite must fail once budget exhausted");
+
+    // Exhausted site at same offset must not shadow a second active site.
+    ArmedSiteEntry pairSites[2] = {jsSite, jsSite};
+    pairSites[0].site_id = 22u;
+    pairSites[0].sample_budget = 1u;
+    pairSites[1].site_id = 23u;
+    pairSites[1].sample_budget = 1u;
+    UpdateArmedSiteTable(pairSites, 2u, true);
+    check(MatchArmedJsSite(hexAbc, 64u, &jsMatch) && jsMatch.site_id == 22u,
+          "first overlapping site 22 must match");
+    check(MatchArmedJsSite(hexAbc, 64u, &jsMatch) && jsMatch.site_id == 23u,
+          "exhausted site 22 must not shadow active site 23");
+    check(!HasArmedJsSites() && !ScriptHasActiveProbe(hexAbc),
+          "both overlapping sites exhausted must clear active gates");
+
+    // Re-arm and verify DisableCaptureImmediately clears gHasArmedJsSites.
+    UpdateArmedSiteTable(&jsSite, 1u, true);
+    check(HasArmedJsSites(), "HasArmedJsSites must re-enable on re-arm");
+    DisableCaptureImmediately();
+    check(!HasArmedJsSites(),
+          "DisableCaptureImmediately must clear HasArmedJsSites");
+    ClearArmedSiteTable();
   }
 
   return ok ? 0 : 1;
