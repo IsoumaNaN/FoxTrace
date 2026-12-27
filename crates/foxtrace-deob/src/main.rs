@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use foxtrace_deob::{
-    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_PASSES, DeobOptions, analyze_js_bytes,
+    DEFAULT_MAX_INPUT_BYTES, DEFAULT_MAX_PASSES, DeobLevel, DeobOptions, analyze_js_bytes,
 };
 
 #[derive(Debug, Parser)]
@@ -37,6 +37,10 @@ struct Cli {
     /// Only pretty-format and extract facts (skip constant folding / string-array decode).
     #[arg(long, default_value_t = false)]
     pretty_only: bool,
+
+    /// Deobfuscation aggressiveness level (`pretty_only`, `safe_ast`, `ssa_fold`, `structured_clean`).
+    #[arg(long, default_value = "safe_ast")]
+    level: DeobLevel,
 
     /// Omit formatted-to-original byte offset mappings to shrink JSON output.
     #[arg(long, default_value_t = false)]
@@ -121,6 +125,8 @@ fn main() {
         source_filename,
         pretty_only: cli.pretty_only,
         include_offset_map: !cli.no_offset_map,
+        level: cli.level,
+        ..DeobOptions::default()
     };
 
     let result = match analyze_js_bytes(&bytes, &options) {

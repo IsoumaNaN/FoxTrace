@@ -2,18 +2,24 @@ use std::collections::{HashMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    ArrowFunctionBody, AssignmentExpression, BinaryExpression, CallExpression,
-    ComputedMemberExpression, Expression, ForStatement, ForStatementInit, Function, Program,
-    SimpleAssignmentTarget, Statement, StringLiteral, UnaryExpression, VariableDeclarator,
-    WhileStatement,
+    ArrowFunctionBody, ArrowFunctionExpression, AssignmentExpression, BinaryExpression,
+    CallExpression, ComputedMemberExpression, DoWhileStatement, Expression, ForStatement,
+    ForStatementInit, Function, IfStatement, LogicalExpression, Program, SimpleAssignmentTarget,
+    Statement, StringLiteral, SwitchStatement, TryStatement, UnaryExpression, UpdateExpression,
+    VariableDeclarator, WhileStatement,
 };
 use oxc_ast_visit::{Visit, walk};
+use oxc_semantic::{ScopeId, Scoping, SemanticBuilder, SymbolId};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::scope::ScopeFlags;
 
-use crate::facts::safe_slice;
+use crate::facts::{
+    analyze_functions_and_self_reflection, resolve_ident_symbol, resolve_simple_target_symbol,
+    safe_slice,
+};
+use crate::hermetic_eval::{HermeticEngine, JsPrimitive};
 use crate::parse_js_auto;
-use crate::types::TransformStats;
+use crate::types::{DeobOptions, MonomorphicCallSiteFact, TransformStats};
 
 const MAX_FOLDED_STRING_LEN: usize = 64 * 1024;
 const MAX_ROTATE_STEPS: usize = 10_000;
@@ -33,6 +39,8 @@ struct TextEdit {
 enum EditKind {
     ConstantFold,
     StringLookup,
+    HermeticCall,
+    RuntimeCall,
     MemberSimplify,
 }
 
@@ -2693,35 +2701,225 @@ impl<'a> Visit<'a> for StringArrayAnalyzer<'_> {
     }
 }
 
-struct EditCollector<'src> {
+#[derive(Debug, Clone)]
+enum DecoderTarget {
+    Hermetic(SymbolId),
+    FastString(String),
+    FastByte(String),
+}
+
+fn span_overlaps_any(span: Span, protected: &[Span]) -> bool {
+    protected
+        .iter()
+        .any(|p| span.start < p.end && span.end > p.start)
+}
+
+fn collect_tainted_scopes(scoping: &Scoping) -> HashSet<ScopeId> {
+    let mut tainted = HashSet::new();
+    let mut with_scopes = Vec::new();
+    for scope_id in scoping.scope_descendants_from_root() {
+        let flags = scoping.scope_flags(scope_id);
+        if flags.contains_direct_eval() || flags.is_with() {
+            for anc in scoping.scope_ancestors(scope_id) {
+                tainted.insert(anc);
+            }
+            if flags.is_with() {
+                with_scopes.push(scope_id);
+            }
+        }
+    }
+    if !with_scopes.is_empty() {
+        for scope_id in scoping.scope_descendants_from_root() {
+            if scoping
+                .scope_ancestors(scope_id)
+                .any(|anc| with_scopes.contains(&anc))
+            {
+                tainted.insert(scope_id);
+            }
+        }
+    }
+    tainted
+}
+
+fn has_any_read_ref(scoping: &Scoping, sym: SymbolId) -> bool {
+    scoping
+        .get_resolved_references(sym)
+        .any(|r| r.is_read())
+}
+
+fn has_any_write_ref(scoping: &Scoping, sym: SymbolId) -> bool {
+    scoping
+        .get_resolved_references(sym)
+        .any(|r| r.is_write())
+}
+
+fn eval_const_primitive(expr: &Expression<'_>) -> Option<JsPrimitive> {
+    match unwrap_parens(expr) {
+        Expression::NullLiteral(_) => Some(JsPrimitive::Null),
+        other => match eval_const_expr(other)? {
+            ConstValue::Str(s) => Some(JsPrimitive::Str(s)),
+            ConstValue::Num(n) => Some(JsPrimitive::Num(n)),
+            ConstValue::Bool(b) => Some(JsPrimitive::Bool(b)),
+        },
+    }
+}
+
+fn validate_runtime_call_values(
+    source: &str,
+    facts: &[MonomorphicCallSiteFact],
+) -> HashMap<(u32, u32), String> {
+    let mut map = HashMap::new();
+    for fact in facts {
+        let start = fact.byte_start as usize;
+        let end = fact.byte_end as usize;
+        if start >= end
+            || end > source.len()
+            || !source.is_char_boundary(start)
+            || !source.is_char_boundary(end)
+        {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&fact.literal_json) else {
+            continue;
+        };
+        let literal = match val {
+            serde_json::Value::String(s) if s.len() <= MAX_FOLDED_STRING_LEN => {
+                serde_json::to_string(&s).ok()
+            }
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .and_then(|f| JsPrimitive::Num(f).to_js_literal()),
+            serde_json::Value::Bool(b) => Some(if b { "true".to_owned() } else { "false".to_owned() }),
+            serde_json::Value::Null => Some("null".to_owned()),
+            _ => None,
+        };
+        if let Some(lit) = literal {
+            map.insert((fact.byte_start, fact.byte_end), lit);
+        }
+    }
+    map
+}
+
+struct WrittenSymbolCollector<'sc> {
+    scoping: &'sc Scoping,
+    written: HashSet<SymbolId>,
+}
+
+impl<'sc> WrittenSymbolCollector<'sc> {
+    fn from_stmt(scoping: &'sc Scoping, stmt: &Statement<'_>) -> HashSet<SymbolId> {
+        let mut c = Self {
+            scoping,
+            written: HashSet::new(),
+        };
+        c.visit_statement(stmt);
+        c.written
+    }
+
+    fn from_stmts(scoping: &'sc Scoping, stmts: &[Statement<'_>]) -> HashSet<SymbolId> {
+        let mut c = Self {
+            scoping,
+            written: HashSet::new(),
+        };
+        for stmt in stmts {
+            c.visit_statement(stmt);
+        }
+        c.written
+    }
+
+    fn from_expr(scoping: &'sc Scoping, expr: &Expression<'_>) -> HashSet<SymbolId> {
+        let mut c = Self {
+            scoping,
+            written: HashSet::new(),
+        };
+        c.visit_expression(expr);
+        c.written
+    }
+}
+
+impl<'a> Visit<'a> for WrittenSymbolCollector<'_> {
+    fn visit_binding_identifier(&mut self, id: &oxc_ast::ast::BindingIdentifier<'a>) {
+        if let Some(sym) = id.symbol_id.get() {
+            self.written.insert(sym);
+        }
+        walk::walk_binding_identifier(self, id);
+    }
+
+    fn visit_identifier_reference(&mut self, id: &oxc_ast::ast::IdentifierReference<'a>) {
+        if let Some(ref_id) = id.reference_id.get() {
+            let reference = self.scoping.get_reference(ref_id);
+            if reference.is_write()
+                && let Some(sym) = reference.symbol_id()
+            {
+                self.written.insert(sym);
+            }
+        }
+        walk::walk_identifier_reference(self, id);
+    }
+}
+
+struct EditCollector<'src, 'a, 'sc> {
     source: &'src str,
+    scoping: &'sc Scoping,
+    tainted_scopes: HashSet<ScopeId>,
+    name_counts: HashMap<String, usize>,
+    protected_spans: &'sc [Span],
+    runtime_call_map: &'sc HashMap<(u32, u32), String>,
+    hermetic: &'sc mut HermeticEngine<'a>,
     string_arrays: &'src HashMap<String, Vec<String>>,
     decoders: &'src HashMap<String, StringArrayDecoder>,
     string_transforms: &'src HashMap<String, StringTransformSpec>,
     byte_tables: &'src HashMap<String, Vec<u8>>,
     byte_decoders: &'src HashMap<String, ByteTableDecoder>,
+    sym_aliases: HashMap<SymbolId, DecoderTarget>,
     edits: Vec<TextEdit>,
     skip_until: usize,
 }
 
-impl<'src> EditCollector<'src> {
-    fn new(source: &'src str, analyzer: &'src StringArrayAnalyzer<'src>) -> Self {
+impl<'src, 'a, 'sc> EditCollector<'src, 'a, 'sc> {
+    fn new(
+        source: &'src str,
+        scoping: &'sc Scoping,
+        protected_spans: &'sc [Span],
+        runtime_call_map: &'sc HashMap<(u32, u32), String>,
+        hermetic: &'sc mut HermeticEngine<'a>,
+        analyzer: &'src StringArrayAnalyzer<'src>,
+    ) -> Self {
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for name in scoping.symbol_names() {
+            *name_counts.entry(name.to_owned()).or_insert(0) += 1;
+        }
         Self {
             source,
+            scoping,
+            tainted_scopes: collect_tainted_scopes(scoping),
+            name_counts,
+            protected_spans,
+            runtime_call_map,
+            hermetic,
             string_arrays: &analyzer.string_arrays,
             decoders: &analyzer.decoders,
             string_transforms: &analyzer.string_transforms,
             byte_tables: &analyzer.byte_tables,
             byte_decoders: &analyzer.byte_decoders,
+            sym_aliases: HashMap::new(),
             edits: Vec::new(),
             skip_until: 0,
         }
     }
 
+    fn is_unshadowed_name(&self, name: &str) -> bool {
+        self.name_counts.get(name).copied().unwrap_or(0) <= 1
+    }
+
     fn push_edit(&mut self, span: Span, replacement: String, kind: EditKind) -> bool {
         let start = span.start as usize;
         let end = span.end as usize;
-        if start < self.skip_until || end > self.source.len() || start >= end {
+        if start < self.skip_until
+            || end > self.source.len()
+            || start >= end
+            || span_overlaps_any(span, self.protected_spans)
+        {
             return false;
         }
         let current = safe_slice(self.source, span);
@@ -2737,12 +2935,346 @@ impl<'src> EditCollector<'src> {
         self.skip_until = end;
         true
     }
+
+    fn resolve_decoder_target(&self, expr: &Expression<'_>) -> Option<DecoderTarget> {
+        let Expression::Identifier(id) = unwrap_parens(expr) else {
+            return None;
+        };
+        if let Some(sym) = resolve_ident_symbol(self.scoping, id) {
+            if let Some(aliased) = self.sym_aliases.get(&sym) {
+                return Some(aliased.clone());
+            }
+            if self.hermetic.contains(sym) {
+                return Some(DecoderTarget::Hermetic(sym));
+            }
+        }
+        let name = id.name.as_str();
+        if self.is_unshadowed_name(name) {
+            if self.decoders.contains_key(name) {
+                return Some(DecoderTarget::FastString(name.to_owned()));
+            }
+            if self.byte_decoders.contains_key(name) {
+                return Some(DecoderTarget::FastByte(name.to_owned()));
+            }
+        }
+        None
+    }
+
+    fn eval_decoder_call(
+        &mut self,
+        target: &DecoderTarget,
+        call: &CallExpression<'_>,
+    ) -> Option<(String, EditKind)> {
+        match target {
+            DecoderTarget::FastString(name) => {
+                if call.arguments.len() != 1 {
+                    return None;
+                }
+                let arg0 = call.arguments[0].as_expression()?;
+                let dec = self.decoders.get(name.as_str())?;
+                let arr = self.string_arrays.get(&dec.array_name)?;
+                let raw_idx = eval_const_i64(arg0)?;
+                let adjusted = raw_idx.saturating_add(dec.offset);
+                if adjusted < 0 {
+                    return None;
+                }
+                let raw_val = arr.get(adjusted as usize)?;
+                let mut current = Some(raw_val.clone());
+                for wrapper_name in &dec.wrapper_fns {
+                    let spec = self.string_transforms.get(wrapper_name)?;
+                    current = current.and_then(|s| apply_string_transform(&s, spec));
+                }
+                if let Some(ref inline_spec) = dec.inline_transform {
+                    current = current.and_then(|s| apply_string_transform(&s, inline_spec));
+                }
+                let decoded = current?;
+                let lit = serde_json::to_string(&decoded).ok()?;
+                Some((lit, EditKind::StringLookup))
+            }
+            DecoderTarget::FastByte(name) => {
+                if !(1..=2).contains(&call.arguments.len()) {
+                    return None;
+                }
+                let byte_dec = self.byte_decoders.get(name.as_str())?;
+                let table = self.byte_tables.get(&byte_dec.table_name)?;
+                let mut const_args = Vec::with_capacity(call.arguments.len());
+                for arg in &call.arguments {
+                    let arg_expr = arg.as_expression()?;
+                    const_args.push(eval_const_i64(arg_expr)?);
+                }
+                let decoded = decode_byte_table_call(table, byte_dec, &const_args)?;
+                let lit = serde_json::to_string(&decoded).ok()?;
+                Some((lit, EditKind::StringLookup))
+            }
+            DecoderTarget::Hermetic(sym) => {
+                if !(1..=4).contains(&call.arguments.len()) {
+                    return None;
+                }
+                if self.hermetic.is_inside_slice_def(*sym, call.span) {
+                    return None;
+                }
+                let mut prim_args = Vec::with_capacity(call.arguments.len());
+                for arg in &call.arguments {
+                    let arg_expr = arg.as_expression()?;
+                    prim_args.push(eval_const_primitive(arg_expr)?);
+                }
+                let result = self.hermetic.eval_call(*sym, &prim_args)?;
+                let lit = result.to_js_literal()?;
+                Some((lit, EditKind::HermeticCall))
+            }
+        }
+    }
+
+    fn try_fold_dead_alias_sequence(&self, expr: &Expression<'_>) -> Option<String> {
+        let Expression::SequenceExpression(seq) = unwrap_parens(expr) else {
+            return None;
+        };
+        if seq.expressions.len() != 2 {
+            return None;
+        }
+        let Expression::AssignmentExpression(assign) = unwrap_parens(&seq.expressions[0]) else {
+            return None;
+        };
+        if assign.operator.as_str() != "=" {
+            return None;
+        }
+        let lhs_sym = assign
+            .left
+            .as_simple_assignment_target()
+            .and_then(|t| resolve_simple_target_symbol(self.scoping, t))?;
+        let sym_scope = self.scoping.symbol_scope_id(lhs_sym);
+        if self.scoping.scope_flags(sym_scope).is_top() || self.tainted_scopes.contains(&sym_scope)
+        {
+            return None;
+        }
+        if has_any_read_ref(self.scoping, lhs_sym) {
+            return None;
+        }
+        // Only drop pure RHS (bound identifier read or primitive constant).
+        let rhs_is_pure = match unwrap_parens(&assign.right) {
+            Expression::Identifier(id) => resolve_ident_symbol(self.scoping, id).is_some(),
+            other => eval_const_primitive(other).is_some(),
+        };
+        if !rhs_is_pure {
+            return None;
+        }
+        let tail = eval_const_primitive(&seq.expressions[1])?;
+        tail.to_js_literal()
+    }
 }
 
-impl<'a> Visit<'a> for EditCollector<'_> {
+impl<'a> Visit<'a> for EditCollector<'_, '_, '_> {
+    fn visit_variable_declarator(&mut self, decl: &VariableDeclarator<'a>) {
+        // Strict left-to-right evaluation: visit RHS BEFORE binding/re-binding LHS
+        // so `var d = outerDec, d = [d(0), d(1)];` resolves `d(0)` and `d(1)` against `outerDec`.
+        if let Some(init) = decl.init.as_ref() {
+            self.visit_expression(init);
+        }
+        if let Some(id) = decl.id.get_binding_identifier()
+            && let Some(sym) = id.symbol_id.get()
+        {
+            if let Some(init) = decl.init.as_ref()
+                && let Some(target) = self.resolve_decoder_target(init)
+            {
+                self.sym_aliases.insert(sym, target);
+            } else {
+                self.sym_aliases.remove(&sym);
+            }
+        }
+    }
+
+    fn visit_assignment_expression(&mut self, assign: &AssignmentExpression<'a>) {
+        self.visit_assignment_target(&assign.left);
+        self.visit_expression(&assign.right);
+        if let Some(lhs_sym) = assign
+            .left
+            .as_simple_assignment_target()
+            .and_then(|t| resolve_simple_target_symbol(self.scoping, t))
+        {
+            if assign.operator.as_str() == "="
+                && let Some(target) = self.resolve_decoder_target(&assign.right)
+            {
+                self.sym_aliases.insert(lhs_sym, target);
+            } else {
+                self.sym_aliases.remove(&lhs_sym);
+            }
+        }
+    }
+
+    fn visit_update_expression(&mut self, upd: &UpdateExpression<'a>) {
+        if let Some(sym) = resolve_simple_target_symbol(self.scoping, &upd.argument) {
+            self.sym_aliases.remove(&sym);
+        }
+        walk::walk_update_expression(self, upd);
+    }
+
+    fn visit_if_statement(&mut self, stmt: &IfStatement<'a>) {
+        self.visit_expression(&stmt.test);
+        let saved = self.sym_aliases.clone();
+        self.visit_statement(&stmt.consequent);
+        let mut written = WrittenSymbolCollector::from_stmt(self.scoping, &stmt.consequent);
+        if let Some(alt) = stmt.alternate.as_ref() {
+            self.sym_aliases = saved.clone();
+            self.visit_statement(alt);
+            written.extend(WrittenSymbolCollector::from_stmt(self.scoping, alt));
+        }
+        self.sym_aliases = saved;
+        for sym in written {
+            self.sym_aliases.remove(&sym);
+        }
+    }
+
+    fn visit_for_statement(&mut self, stmt: &ForStatement<'a>) {
+        if let Some(init) = stmt.init.as_ref() {
+            self.visit_for_statement_init(init);
+        }
+        let mut written = WrittenSymbolCollector::from_stmt(self.scoping, &stmt.body);
+        if let Some(test) = stmt.test.as_ref() {
+            written.extend(WrittenSymbolCollector::from_expr(self.scoping, test));
+        }
+        if let Some(upd) = stmt.update.as_ref() {
+            written.extend(WrittenSymbolCollector::from_expr(self.scoping, upd));
+        }
+        for sym in written {
+            self.sym_aliases.remove(&sym);
+        }
+        if let Some(test) = stmt.test.as_ref() {
+            self.visit_expression(test);
+        }
+        if let Some(upd) = stmt.update.as_ref() {
+            self.visit_expression(upd);
+        }
+        self.visit_statement(&stmt.body);
+    }
+
+    fn visit_while_statement(&mut self, stmt: &WhileStatement<'a>) {
+        let mut written = WrittenSymbolCollector::from_expr(self.scoping, &stmt.test);
+        written.extend(WrittenSymbolCollector::from_stmt(self.scoping, &stmt.body));
+        for sym in written {
+            self.sym_aliases.remove(&sym);
+        }
+        self.visit_expression(&stmt.test);
+        self.visit_statement(&stmt.body);
+    }
+
+    fn visit_do_while_statement(&mut self, stmt: &DoWhileStatement<'a>) {
+        let mut written = WrittenSymbolCollector::from_stmt(self.scoping, &stmt.body);
+        written.extend(WrittenSymbolCollector::from_expr(self.scoping, &stmt.test));
+        for sym in written {
+            self.sym_aliases.remove(&sym);
+        }
+        self.visit_statement(&stmt.body);
+        self.visit_expression(&stmt.test);
+    }
+
+    fn visit_switch_statement(&mut self, stmt: &SwitchStatement<'a>) {
+        self.visit_expression(&stmt.discriminant);
+        let mut written = HashSet::new();
+        for case in &stmt.cases {
+            if let Some(test) = case.test.as_ref() {
+                written.extend(WrittenSymbolCollector::from_expr(self.scoping, test));
+            }
+            written.extend(WrittenSymbolCollector::from_stmts(self.scoping, &case.consequent));
+        }
+        for sym in &written {
+            self.sym_aliases.remove(sym);
+        }
+        let saved = self.sym_aliases.clone();
+        for case in &stmt.cases {
+            self.sym_aliases = saved.clone();
+            if let Some(test) = case.test.as_ref() {
+                self.visit_expression(test);
+            }
+            for s in &case.consequent {
+                self.visit_statement(s);
+            }
+        }
+        self.sym_aliases = saved;
+    }
+
+    fn visit_try_statement(&mut self, stmt: &TryStatement<'a>) {
+        let mut written = WrittenSymbolCollector::from_stmts(self.scoping, &stmt.block.body);
+        if let Some(h) = stmt.handler.as_ref() {
+            written.extend(WrittenSymbolCollector::from_stmts(self.scoping, &h.body.body));
+        }
+        if let Some(f) = stmt.finalizer.as_ref() {
+            written.extend(WrittenSymbolCollector::from_stmts(self.scoping, &f.body));
+        }
+        let saved = self.sym_aliases.clone();
+        self.visit_block_statement(&stmt.block);
+        if let Some(h) = stmt.handler.as_ref() {
+            self.sym_aliases = saved.clone();
+            for sym in &written {
+                self.sym_aliases.remove(sym);
+            }
+            self.visit_catch_clause(h);
+        }
+        if let Some(f) = stmt.finalizer.as_ref() {
+            self.sym_aliases = saved.clone();
+            for sym in &written {
+                self.sym_aliases.remove(sym);
+            }
+            self.visit_block_statement(f);
+        }
+        self.sym_aliases = saved;
+        for sym in written {
+            self.sym_aliases.remove(&sym);
+        }
+    }
+
+    fn visit_logical_expression(&mut self, log: &LogicalExpression<'a>) {
+        self.visit_expression(&log.left);
+        let saved = self.sym_aliases.clone();
+        let written_right = WrittenSymbolCollector::from_expr(self.scoping, &log.right);
+        self.visit_expression(&log.right);
+        self.sym_aliases = saved;
+        for sym in written_right {
+            self.sym_aliases.remove(&sym);
+        }
+    }
+
+    fn visit_function(&mut self, func: &Function<'a>, flags: ScopeFlags) {
+        let saved = self.sym_aliases.clone();
+        // Retain only immutable outer aliases inside nested function scopes.
+        self.sym_aliases
+            .retain(|sym, _| !has_any_write_ref(self.scoping, *sym));
+        walk::walk_function(self, func, flags);
+        self.sym_aliases = saved;
+    }
+
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        let saved = self.sym_aliases.clone();
+        self.sym_aliases
+            .retain(|sym, _| !has_any_write_ref(self.scoping, *sym));
+        walk::walk_arrow_function_expression(self, arrow);
+        self.sym_aliases = saved;
+    }
+
     fn visit_expression(&mut self, expr: &Expression<'a>) {
         let span = expr.span();
         if (span.start as usize) < self.skip_until {
+            return;
+        }
+        if span_overlaps_any(span, self.protected_spans) {
+            return;
+        }
+
+        // 0. Pass-1 runtime ground-truth monomorphic call replacement (WP2/WP4).
+        if let Expression::CallExpression(call) = expr
+            && let Some(lit) = self.runtime_call_map.get(&(call.span.start, call.span.end))
+            && self.push_edit(call.span, lit.clone(), EditKind::RuntimeCall)
+        {
+            return;
+        }
+
+        // 0b. Clean up dead local inline-alias sequence `((alias = outerDec), "lit")` -> `"lit"`
+        // once all subsequent calls to `alias` have been folded away.
+        if matches!(
+            expr,
+            Expression::ParenthesizedExpression(_) | Expression::SequenceExpression(_)
+        ) && let Some(lit) = self.try_fold_dead_alias_sequence(expr)
+            && self.push_edit(span, lit, EditKind::ConstantFold)
+        {
             return;
         }
 
@@ -2767,6 +3299,10 @@ impl<'a> Visit<'a> for EditCollector<'_> {
                     Expression::NumericLiteral(_)
                         | Expression::BinaryExpression(_)
                         | Expression::UnaryExpression(_)
+                        | Expression::AssignmentExpression(_)
+                        | Expression::ConditionalExpression(_)
+                        | Expression::LogicalExpression(_)
+                        | Expression::SequenceExpression(_)
                 )
             {
                 let obj_src = safe_slice(self.source, comp.object.span());
@@ -2779,64 +3315,75 @@ impl<'a> Visit<'a> for EditCollector<'_> {
             }
         }
 
-        // 2a. String-array decoder function call: `_0xdec(0x102)` (plain, custom/std B64, XOR)
-        if let Expression::CallExpression(call) = expr
-            && call.arguments.len() == 1
-            && let (Expression::Identifier(callee_id), Some(arg0)) =
-                (unwrap_parens(&call.callee), call.arguments[0].as_expression())
-            && let Some(dec) = self.decoders.get(callee_id.name.as_str())
-            && let Some(arr) = self.string_arrays.get(&dec.array_name)
-            && let Some(raw_idx) = eval_const_i64(arg0)
-        {
-            let adjusted = raw_idx.saturating_add(dec.offset);
-            if adjusted >= 0
-                && let Some(raw_val) = arr.get(adjusted as usize)
+        // 2. Decoder call evaluation (fast-path string/byte decoders, scope-exact SymbolId
+        // aliases, inline assignment `(alias = outerDec)(arg)`, and pure HermeticEngine).
+        if let Expression::CallExpression(call) = expr {
+            // 2a. Inline assignment call target: `(alias = outerDec)(2)`
+            if let Expression::AssignmentExpression(assign) = unwrap_parens(&call.callee)
+                && assign.operator.as_str() == "="
+                && let Some(target) = self.resolve_decoder_target(&assign.right)
+                && let Some(lhs_sym) = assign
+                    .left
+                    .as_simple_assignment_target()
+                    .and_then(|t| resolve_simple_target_symbol(self.scoping, t))
             {
-                let mut current = Some(raw_val.clone());
-                for wrapper_name in &dec.wrapper_fns {
-                    let Some(spec) = self.string_transforms.get(wrapper_name) else {
-                        current = None;
-                        break;
-                    };
-                    current = current.and_then(|s| apply_string_transform(&s, spec));
-                }
-                if let Some(ref inline_spec) = dec.inline_transform {
-                    current = current.and_then(|s| apply_string_transform(&s, inline_spec));
-                }
-                if let Some(decoded) = current
-                    && let Ok(lit) = serde_json::to_string(&decoded)
-                    && self.push_edit(call.span, lit, EditKind::StringLookup)
-                {
-                    return;
+                self.sym_aliases.insert(lhs_sym, target.clone());
+                if let Some((lit, kind)) = self.eval_decoder_call(&target, call) {
+                    let assign_src = safe_slice(self.source, assign.span);
+                    let replacement = format!("(({assign_src}), {lit})");
+                    if self.push_edit(call.span, replacement, kind) {
+                        return;
+                    }
                 }
             }
-        }
 
-        // 2b. Integer byte-table decoder call: `_decBytes(off, len)` or `_decBytes(off)`
-        if let Expression::CallExpression(call) = expr
-            && (1..=2).contains(&call.arguments.len())
-            && let Expression::Identifier(callee_id) = unwrap_parens(&call.callee)
-            && let Some(byte_dec) = self.byte_decoders.get(callee_id.name.as_str())
-            && let Some(table) = self.byte_tables.get(&byte_dec.table_name)
-        {
-            let mut const_args = Vec::with_capacity(call.arguments.len());
-            let mut all_const = true;
-            for arg in &call.arguments {
-                if let Some(arg_expr) = arg.as_expression()
-                    && let Some(v) = eval_const_i64(arg_expr)
-                {
-                    const_args.push(v);
+            // 2b. Identifier call target: direct fast-path, SymbolId alias, or HermeticEngine.
+            if let Expression::Identifier(callee_id) = unwrap_parens(&call.callee) {
+                let callee_sym = resolve_ident_symbol(self.scoping, callee_id);
+                let aliased = callee_sym.and_then(|s| self.sym_aliases.get(&s).cloned());
+                let name = callee_id.name.as_str();
+
+                // Prefer aliased target first (handles self-shadowing `var d = outerDec, d = [d(0)]`).
+                if let Some(target) = aliased {
+                    if let Some((lit, kind)) = self.eval_decoder_call(&target, call)
+                        && self.push_edit(call.span, lit, kind)
+                    {
+                        return;
+                    }
                 } else {
-                    all_const = false;
-                    break;
+                    // Fast-path string-array decoder (only when name is unshadowed across scopes).
+                    let fast_str = if self.is_unshadowed_name(name) && self.decoders.contains_key(name) {
+                        self.eval_decoder_call(&DecoderTarget::FastString(name.to_owned()), call)
+                    } else {
+                        None
+                    };
+                    if let Some((lit, kind)) = fast_str
+                        && self.push_edit(call.span, lit, kind)
+                    {
+                        return;
+                    }
+
+                    let fast_byte =
+                        if self.is_unshadowed_name(name) && self.byte_decoders.contains_key(name) {
+                            self.eval_decoder_call(&DecoderTarget::FastByte(name.to_owned()), call)
+                        } else {
+                            None
+                        };
+                    if let Some((lit, kind)) = fast_byte
+                        && self.push_edit(call.span, lit, kind)
+                    {
+                        return;
+                    }
+
+                    if let Some(sym) = callee_sym
+                        && self.hermetic.contains(sym)
+                        && let Some((lit, kind)) =
+                            self.eval_decoder_call(&DecoderTarget::Hermetic(sym), call)
+                        && self.push_edit(call.span, lit, kind)
+                    {
+                        return;
+                    }
                 }
-            }
-            if all_const
-                && let Some(decoded) = decode_byte_table_call(table, byte_dec, &const_args)
-                && let Ok(lit) = serde_json::to_string(&decoded)
-                && self.push_edit(call.span, lit, EditKind::StringLookup)
-            {
-                return;
             }
         }
 
@@ -2938,12 +3485,30 @@ fn apply_edits(source: &str, mut edits: Vec<TextEdit>) -> Option<String> {
     Some(out)
 }
 
-fn run_single_pass(
-    current: &str,
-    program: &Program<'_>,
+fn run_single_pass<'a>(
+    current: &'a str,
+    program: &'a Program<'a>,
+    protected_fn_ids: &HashSet<u32>,
+    runtime_call_map: &HashMap<(u32, u32), String>,
     stats: &mut TransformStats,
     seen_arrays: &mut HashSet<String>,
 ) -> Option<String> {
+    let semantic_ret = SemanticBuilder::new().build(program);
+    let scoping = semantic_ret.semantic.scoping();
+    let (indexed_fns, mut observed_syms, _) =
+        analyze_functions_and_self_reflection(program, scoping, &[]);
+    let mut protected_spans = Vec::new();
+    for f in &indexed_fns {
+        if f.source_text_observed || protected_fn_ids.contains(&f.function_id) {
+            protected_spans.push(f.span);
+            if let Some(sym) = f.symbol_id {
+                observed_syms.insert(sym);
+            }
+        }
+    }
+
+    let mut hermetic = HermeticEngine::build(current, program, scoping, &observed_syms);
+
     let mut analyzer = StringArrayAnalyzer::new(current);
     analyzer.visit_program(program);
 
@@ -2988,7 +3553,14 @@ fn run_single_pass(
         seen_arrays.insert(dec.table_name.clone());
     }
 
-    let mut collector = EditCollector::new(current, &analyzer);
+    let mut collector = EditCollector::new(
+        current,
+        scoping,
+        &protected_spans,
+        runtime_call_map,
+        &mut hermetic,
+        &analyzer,
+    );
     collector.visit_program(program);
 
     if collector.edits.is_empty() {
@@ -2997,11 +3569,21 @@ fn run_single_pass(
 
     let mut folded = 0usize;
     let mut lookups = 0usize;
+    let mut hermetic_calls = 0usize;
+    let mut runtime_calls = 0usize;
     let mut members = 0usize;
     for edit in &collector.edits {
         match edit.kind {
             EditKind::ConstantFold => folded += 1,
             EditKind::StringLookup => lookups += 1,
+            EditKind::HermeticCall => {
+                hermetic_calls += 1;
+                lookups += 1;
+            }
+            EditKind::RuntimeCall => {
+                runtime_calls += 1;
+                lookups += 1;
+            }
             EditKind::MemberSimplify => members += 1,
         }
     }
@@ -3017,8 +3599,53 @@ fn run_single_pass(
 
     stats.constants_folded += folded;
     stats.string_lookups_replaced += lookups;
+    stats.hermetic_calls_decoded += hermetic_calls;
+    stats.runtime_calls_replaced += runtime_calls;
     stats.member_accesses_simplified += members;
     Some(candidate)
+}
+
+/// Runs non-destructive fixed-point deobfuscation passes on `original`,
+/// honoring `options.runtime_call_values` (on Pass 1) and `protected_fn_ids`
+/// (`SOURCE_TEXT_OBSERVED` and skipped functions). Never mutates `original`.
+pub fn run_deobfuscation_passes_with_options(
+    original: &str,
+    options: &DeobOptions,
+    protected_fn_ids: &HashSet<u32>,
+) -> (String, TransformStats) {
+    let mut current = original.to_owned();
+    let mut stats = TransformStats::default();
+    let mut seen_arrays = HashSet::new();
+    let pass0_runtime = validate_runtime_call_values(original, &options.runtime_call_values);
+    let empty_runtime = HashMap::new();
+
+    for pass_idx in 0..options.max_passes.max(1) {
+        let allocator = Allocator::default();
+        let parsed = parse_js_auto(&allocator, &current);
+        if !parsed.diagnostics.is_empty() {
+            break;
+        }
+        stats.passes_run += 1;
+        let runtime_map = if pass_idx == 0 {
+            &pass0_runtime
+        } else {
+            &empty_runtime
+        };
+        match run_single_pass(
+            &current,
+            &parsed.program,
+            protected_fn_ids,
+            runtime_map,
+            &mut stats,
+            &mut seen_arrays,
+        ) {
+            Some(next) if next != current => current = next,
+            _ => break,
+        }
+    }
+
+    stats.string_arrays_decoded = seen_arrays.len();
+    (current, stats)
 }
 
 /// Runs non-destructive fixed-point deobfuscation passes on `original`,
@@ -3027,23 +3654,9 @@ pub fn run_deobfuscation_passes(
     original: &str,
     max_passes: usize,
 ) -> (String, TransformStats) {
-    let mut current = original.to_owned();
-    let mut stats = TransformStats::default();
-    let mut seen_arrays = HashSet::new();
-
-    for _ in 0..max_passes.max(1) {
-        let allocator = Allocator::default();
-        let parsed = parse_js_auto(&allocator, &current);
-        if !parsed.diagnostics.is_empty() {
-            break;
-        }
-        stats.passes_run += 1;
-        match run_single_pass(&current, &parsed.program, &mut stats, &mut seen_arrays) {
-            Some(next) if next != current => current = next,
-            _ => break,
-        }
-    }
-
-    stats.string_arrays_decoded = seen_arrays.len();
-    (current, stats)
+    let opts = DeobOptions {
+        max_passes,
+        ..DeobOptions::default()
+    };
+    run_deobfuscation_passes_with_options(original, &opts, &HashSet::new())
 }
