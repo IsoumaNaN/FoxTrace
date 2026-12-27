@@ -12,6 +12,7 @@ use foxtrace_backend::ApiError;
 use foxtrace_backend::console::{ConsoleEvalRequest, eval_console};
 use foxtrace_backend::fingerprints::{FingerprintQuery, query_fingerprints};
 use foxtrace_backend::flow::trace_request_lineage;
+use foxtrace_backend::harness::{ExportGoldenVectorRequest, export_golden_vector_harness};
 use foxtrace_backend::recording::inspect_recording;
 use foxtrace_backend::security::resolve_existing_session_dir;
 use foxtrace_backend::sources::{
@@ -20,7 +21,10 @@ use foxtrace_backend::sources::{
 use foxtrace_backend::store::{compute_completeness, list_sessions, read_session_meta};
 use foxtrace_backend::supervisor::ControlTarget;
 use foxtrace_backend::traffic::{TrafficQuery, get_request_detail, query_traffic};
-use foxtrace_backend::vm::{ArmSitesRequest, VmQuery, arm_dispatch_sites, query_vm};
+use foxtrace_backend::vm::{
+    ArmSitesRequest, LiftVmTraceRequest, VmQuery, arm_dispatch_sites,
+    lift_vm_dispatch_trace_for_session, query_vm,
+};
 use foxtrace_backend::wasm::{WasmRunRequest, inspect_wasm_artifact, run_wasm_artifact};
 use foxtrace_proto::load_token_file;
 use serde::{Deserialize, Serialize};
@@ -263,14 +267,7 @@ impl McpServer {
                 let sid = req_str(args, "session_id")?;
                 let sha256 = req_str(args, "sha256")?;
                 let dir = resolve_existing_session_dir(&self.sessions_dir, sid)?;
-                let req = DeobfuscateRequest {
-                    force: args.get("force").and_then(Value::as_bool).unwrap_or(false),
-                    timeout_ms: args.get("timeout_ms").and_then(Value::as_u64),
-                    pretty_only: args
-                        .get("pretty_only")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                };
+                let req: DeobfuscateRequest = serde_json::from_value(args.clone())?;
                 let res = deobfuscate_source(&dir, sha256, &req, self.deob_exe.as_deref())?;
                 Ok(serde_json::to_value(res)?)
             }
@@ -331,6 +328,21 @@ impl McpServer {
                 let sid = req_str(args, "session_id")?;
                 let dir = resolve_existing_session_dir(&self.sessions_dir, sid)?;
                 let res = inspect_recording(&dir, sid)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "lift_vm_dispatch_trace" => {
+                let sid = req_str(args, "session_id")?;
+                let dir = resolve_existing_session_dir(&self.sessions_dir, sid)?;
+                let req: LiftVmTraceRequest = serde_json::from_value(args.clone())?;
+                let res = lift_vm_dispatch_trace_for_session(&dir, &req)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "export_golden_vector_harness" => {
+                let sid = req_str(args, "session_id")?;
+                let dir = resolve_existing_session_dir(&self.sessions_dir, sid)?;
+                let req: ExportGoldenVectorRequest = serde_json::from_value(args.clone())?;
+                let res =
+                    export_golden_vector_harness(&dir, sid, &req, self.deob_exe.as_deref())?;
                 Ok(serde_json::to_value(res)?)
             }
             other => Err(ApiError::BadRequest(format!("unknown MCP tool '{other}'"))),
@@ -536,7 +548,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "deobfuscate_source",
-            "description": "Run non-destructive Oxc AST constant folding, string-array decoding, fact extraction, and pretty formatting on a JS artifact.",
+            "description": "Run non-destructive tiered Oxc AST deobfuscation (hermetic micro-sandbox, hostile-ID normalization, effect-token SSA folding, CFG structuring, and runtime SelfReflection/monomorphic oracle hints) on a JS artifact.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "sha256"],
@@ -544,7 +556,17 @@ pub fn tool_definitions() -> Vec<Value> {
                     "session_id": { "type": "string" },
                     "sha256": { "type": "string" },
                     "force": { "type": "boolean" },
-                    "timeout_ms": { "type": "integer" }
+                    "timeout_ms": { "type": "integer" },
+                    "pretty_only": { "type": "boolean" },
+                    "level": {
+                        "type": "string",
+                        "enum": ["pretty_only", "safe_ast", "ssa_fold", "structured_clean"]
+                    },
+                    "skip_aggressive_fn_ids": {
+                        "type": "array",
+                        "items": { "type": "integer" }
+                    },
+                    "use_runtime_oracle": { "type": "boolean" }
                 }
             }
         }),
@@ -618,7 +640,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "arm_dispatch_sites",
-            "description": "Arm static JS/Wasm dispatcher sites on an opt-in wasm_dispatch session and forward UpdateArmedSites over Control Pipe when active.",
+            "description": "Arm JS/Wasm dispatcher sites and forward UpdateArmedSites over Control Pipe when active. JsDispatch sites support live hot-arming on any session (even without wasm_dispatch=true); Wasm sites require wasm_dispatch=true.",
             "inputSchema": {
                 "type": "object",
                 "required": ["session_id", "sites"],
@@ -636,7 +658,17 @@ pub fn tool_definitions() -> Vec<Value> {
                                 "script_hash": { "type": "string" },
                                 "bytecode_offset": { "type": "integer" },
                                 "label": { "type": "string" },
-                                "sample_budget": { "type": "integer" }
+                                "sample_budget": { "type": "integer" },
+                                "watch_frame_slots": {
+                                    "type": "array",
+                                    "maxItems": 8,
+                                    "items": { "type": "integer" }
+                                },
+                                "capture_stack_top": {
+                                    "type": "integer",
+                                    "minimum": 0,
+                                    "maximum": 4
+                                }
                             }
                         }
                     }
@@ -668,6 +700,42 @@ pub fn tool_definitions() -> Vec<Value> {
                 "required": ["session_id"],
                 "properties": {
                     "session_id": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "lift_vm_dispatch_trace",
+            "description": "Lift captured WP4 JS dispatch observations and/or WP1 static VM dispatcher ASTs into readable, effect-folded JavaScript with loop recovery and opcode handler summaries (WP5).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id", "script_sha256"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "script_sha256": { "type": "string" },
+                    "invocation_id": { "type": "integer" },
+                    "site_id": { "type": "integer" },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["dynamic_trace", "symbolic_handlers", "hybrid"]
+                    },
+                    "max_steps": { "type": "integer" }
+                }
+            }
+        }),
+        json!({
+            "name": "export_golden_vector_harness",
+            "description": "Export a standalone, zero-dependency Node/Deno .mjs golden-vector regression harness and companion .meta.json from request lineage, fingerprints, and verified .ftrec replay slices (WP6.2).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["session_id", "request_id", "output_dir"],
+                "properties": {
+                    "session_id": { "type": "string" },
+                    "request_id": { "type": "integer" },
+                    "output_dir": { "type": "string" },
+                    "deob_level": {
+                        "type": "string",
+                        "enum": ["pretty_only", "safe_ast", "ssa_fold", "structured_clean"]
+                    }
                 }
             }
         }),
@@ -927,8 +995,8 @@ mod tests {
     }
 
     #[test]
-    fn stdio_jsonrpc_protocol_and_all_15_tools() {
-        let (_tmp, server, sid, js_sha, wasm_sha) = create_fixture();
+    fn stdio_jsonrpc_protocol_and_all_17_tools() {
+        let (tmp, server, sid, js_sha, wasm_sha) = create_fixture();
 
         let input = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
@@ -952,7 +1020,7 @@ mod tests {
         assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
         assert_eq!(lines[1]["id"], 2);
         let tools = lines[2]["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 17);
 
         let sessions = call_tool(&server, 10, "list_sessions", json!({}));
         assert_eq!(sessions["sessions"][0]["id"], sid);
@@ -1010,7 +1078,7 @@ mod tests {
             &server,
             17,
             "deobfuscate_source",
-            json!({ "session_id": sid, "sha256": js_sha }),
+            json!({ "session_id": sid, "sha256": js_sha, "level": "structured_clean" }),
         );
         assert!(
             deob["deobfuscated_code"]
@@ -1074,15 +1142,51 @@ mod tests {
             "arm_dispatch_sites",
             json!({
                 "session_id": sid,
-                "sites": [{ "script_hash": js_sha, "bytecode_offset": 64, "label": "loop" }]
+                "sites": [{
+                    "script_hash": js_sha,
+                    "bytecode_offset": 64,
+                    "label": "loop",
+                    "watch_frame_slots": [0, 1],
+                    "capture_stack_top": 2
+                }]
             }),
         );
         assert_eq!(armed["armed_count"], 1);
+        assert_eq!(armed["sites"][0]["watch_frame_slots"], json!([0, 1]));
+        assert_eq!(armed["sites"][0]["capture_stack_top"], 2);
 
         let rec = call_tool(&server, 23, "inspect_recording", json!({ "session_id": sid }));
         assert_eq!(rec["all_verified"], true);
         assert_eq!(rec["total_chunks"], 1);
         assert_eq!(rec["kind_counts"]["branch"], 1);
+
+        let lifted = call_tool(
+            &server,
+            231,
+            "lift_vm_dispatch_trace",
+            json!({
+                "session_id": sid,
+                "script_sha256": js_sha,
+                "mode": "symbolic_handlers"
+            }),
+        );
+        assert_eq!(lifted["script_sha256"], js_sha);
+        assert!(lifted["lifted_js"].is_string());
+
+        let gv_dir = tmp.path().join("mcp_gv_out");
+        let gv = call_tool(
+            &server,
+            232,
+            "export_golden_vector_harness",
+            json!({
+                "session_id": sid,
+                "request_id": 55,
+                "output_dir": gv_dir.to_string_lossy()
+            }),
+        );
+        assert_eq!(gv["ok"], true);
+        assert_eq!(gv["scripts_included"], 1);
+        assert!(std::path::Path::new(gv["harness_path"].as_str().expect("path")).is_file());
 
         // eval_native_console must fail closed on inactive session without live control pipe
         let inactive_eval = json!({

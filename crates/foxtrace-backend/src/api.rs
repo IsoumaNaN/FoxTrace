@@ -24,6 +24,7 @@ use crate::debugger::{
 use crate::error::ApiError;
 use crate::fingerprints::{FingerprintQuery, query_fingerprints};
 use crate::flow::build_flow_graph;
+use crate::harness::{ExportGoldenVectorRequest, export_golden_vector_harness};
 use crate::recording::inspect_recording;
 use crate::security::{
     constant_time_str_eq, is_allowed_loopback_origin, resolve_existing_session_dir, validate_sha256,
@@ -39,7 +40,8 @@ use crate::supervisor::{SessionSupervisor, StartSessionRequest};
 use crate::tools::{DecodeRequest, execute_decode_tool};
 use crate::traffic::{TrafficQuery, export_har, get_request_detail, query_traffic};
 use crate::vm::{
-    ArmSitesRequest, VmQuery, WasmMemoryRequest, arm_dispatch_sites, query_vm, read_wasm_memory,
+    ArmSitesRequest, LiftVmTraceRequest, VmQuery, WasmMemoryRequest, arm_dispatch_sites,
+    lift_vm_dispatch_trace_for_session, query_vm, read_wasm_memory,
 };
 use crate::wasm::{WasmRunRequest, inspect_wasm_artifact, run_wasm_artifact};
 use crate::workbench::{
@@ -92,6 +94,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handle_traffic_detail),
         )
         .route("/api/sessions/{id}/export/har", get(handle_export_har))
+        .route(
+            "/api/sessions/{id}/export/golden-vector",
+            post(handle_export_golden_vector),
+        )
         .route("/api/sessions/{id}/fingerprints", get(handle_fingerprints))
         .route("/api/sessions/{id}/sources", get(handle_sources))
         .route(
@@ -116,6 +122,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/sessions/{id}/vm/wasm-memory",
             post(handle_vm_wasm_memory),
+        )
+        .route(
+            "/api/sessions/{id}/vm/lift-trace",
+            post(handle_vm_lift_trace),
         )
         .route("/api/sessions/{id}/console/eval", post(handle_console_eval))
         .route(
@@ -252,6 +262,21 @@ async fn handle_export_har(
     Ok(Json(har))
 }
 
+async fn handle_export_golden_vector(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ExportGoldenVectorRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let dir = resolve_existing_session_dir(&state.sessions_dir, &id)?;
+    let deob_exe = state.deob_exe.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        export_golden_vector_harness(&dir, &id, &req, deob_exe.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError::Internal(format!("golden-vector export task failed: {e}")))??;
+    Ok(Json(serde_json::to_value(res)?))
+}
+
 async fn handle_fingerprints(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -365,6 +390,18 @@ async fn handle_vm_wasm_memory(
     let dir = resolve_existing_session_dir(&state.sessions_dir, &id)?;
     let control = state.supervisor.control_target(&id);
     let res = read_wasm_memory(&dir, &id, &req, control.as_ref()).await?;
+    Ok(Json(serde_json::to_value(res)?))
+}
+
+async fn handle_vm_lift_trace(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<LiftVmTraceRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let dir = resolve_existing_session_dir(&state.sessions_dir, &id)?;
+    let res = tokio::task::spawn_blocking(move || lift_vm_dispatch_trace_for_session(&dir, &req))
+        .await
+        .map_err(|e| ApiError::Internal(format!("VM trace lifting task failed: {e}")))??;
     Ok(Json(serde_json::to_value(res)?))
 }
 

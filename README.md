@@ -19,7 +19,7 @@ Shortcuts inside the desktop UI:
 
 ## MCP server
 
-`foxtrace-mcp.exe` exposes 15 read-only tools over stdio JSON-RPC 2.0 so coding/RE agents can inspect captures directly without scraping UI logs. Copy `mcp_config.example.json` into your MCP client config and point it at your extracted binary and sessions directory:
+`foxtrace-mcp.exe` exposes 17 tools over stdio JSON-RPC 2.0 so coding/RE agents can inspect captures directly without scraping UI logs. Copy `mcp_config.example.json` into your MCP client config and point it at your extracted binary and sessions directory:
 
 ```json
 {
@@ -37,10 +37,10 @@ Shortcuts inside the desktop UI:
 
 Available tools (full schemas in `protocol/mcp-tools-v1.md`):
 - Sessions & integrity: `list_sessions`, `get_completeness`, `inspect_recording`
-- Network & lineage: `query_traffic`, `get_request_detail`, `trace_request_lineage`
+- Network & lineage: `query_traffic`, `get_request_detail`, `trace_request_lineage`, `export_golden_vector_harness`
 - Fingerprinting: `query_fingerprints`
-- Sources & deobfuscation: `list_sources`, `search_sources`, `deobfuscate_source` (Oxc AST)
-- Wasm & VM analysis: `inspect_wasm_module`, `run_wasm_function` (sandboxed `wasmi`), `query_vm_dispatch`, `arm_dispatch_sites`
+- Sources & deobfuscation: `list_sources`, `search_sources`, `deobfuscate_source` (tiered Oxc AST + hermetic sandbox + CFG structurer)
+- Wasm & VM analysis: `inspect_wasm_module`, `run_wasm_function` (sandboxed `wasmi`), `query_vm_dispatch`, `arm_dispatch_sites` (hot-armable JS dispatch + Wasm), `lift_vm_dispatch_trace`
 - Live session control: `eval_native_console`
 
 ## Architecture

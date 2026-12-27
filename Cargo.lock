@@ -468,6 +468,7 @@ dependencies = [
  "flate2",
  "foxtrace-deob",
  "foxtrace-proto",
+ "foxtrace-recorder",
  "hex",
  "percent-encoding",
  "regex",
@@ -558,6 +559,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "foxtrace-deob",
  "foxtrace-proto",
  "hex",
  "serde",

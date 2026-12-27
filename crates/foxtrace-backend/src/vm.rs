@@ -5,8 +5,14 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use foxtrace_deob::{
+    DEFAULT_MAX_INPUT_BYTES, DeobOptions, VmLiftMode, VmTraceLiftRequest, VmTraceLiftResult,
+    VmTraceOp, VmTraceStep, analyze_js_bytes, lift_vm_dispatch_trace,
+};
+use foxtrace_proto::artifact::{ArtifactKind, ArtifactManifestEntry};
 use foxtrace_proto::control::{
-    ArmedSiteKind, ArmedSiteSpec, ControlCommand, MAX_ARMED_SITES, MAX_WASM_MEMORY_READ_BYTES,
+    ArmedSiteKind, ArmedSiteSpec, ControlCommand, MAX_ARMED_SITES, MAX_CAPTURE_STACK_TOP,
+    MAX_WASM_MEMORY_READ_BYTES, MAX_WATCH_FRAME_SLOTS,
 };
 use foxtrace_proto::event::{EventFlags, EventType, StoredEvent};
 use serde::{Deserialize, Serialize};
@@ -17,13 +23,15 @@ use crate::security::{atomic_write_json, validate_sha256};
 use crate::sources::is_browser_internal_source_url;
 use crate::store::{
     collect_manifest_source_urls, index_manifest_by_id, load_interned_script_url, load_manifest,
-    load_session_events, parse_truncated_json_string_field, read_session_meta,
+    load_session_events, parse_truncated_json_string_field, read_blob_bytes, read_session_meta,
     resolve_unique_url_prefix,
 };
 use crate::supervisor::{ControlTarget, send_control_command};
 use crate::traffic::aggregate_requests_with_aliases;
 
 const MAX_API_ARMED_SITES: usize = 256;
+const MAX_VM_SAMPLE_ARTIFACT_BYTES: usize = 256 * 1024;
+const MAX_LIFT_TRACE_STEPS: usize = 50_000;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct VmQuery {
@@ -50,6 +58,10 @@ pub struct ArmedSiteEntry {
     pub label: String,
     #[serde(default = "default_sample_budget")]
     pub sample_budget: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watch_frame_slots: Vec<u16>,
+    #[serde(default)]
+    pub capture_stack_top: u8,
 }
 
 fn default_site_kind() -> ArmedSiteKind {
@@ -90,6 +102,10 @@ pub struct VmObservationItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trap: Option<String>,
     pub linked_request_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_locals: Option<BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_top: Vec<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
     pub payload_utf8: Option<String>,
@@ -131,6 +147,10 @@ pub struct ArmSiteInput {
     pub label: String,
     #[serde(default = "default_sample_budget")]
     pub sample_budget: u32,
+    #[serde(default)]
+    pub watch_frame_slots: Vec<u16>,
+    #[serde(default)]
+    pub capture_stack_top: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -209,6 +229,7 @@ fn normalize_dispatch_kind(raw: &str) -> String {
         "call_indirect" | "wasm_call_indirect" => "call_indirect".to_owned(),
         "trap" | "wasm_trap" | "wasm_execution_outcome" => "wasm_trap".to_owned(),
         "js" | "js_dispatch" | "js_dispatch_observation" => "js_dispatch".to_owned(),
+        "dynamic_code" | "dynamic_code_evaluated" => "dynamic_code_evaluated".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -218,6 +239,7 @@ fn infer_dispatch_kind(event_type: EventType, parsed: Option<&Value>) -> String 
         .and_then(|v| v.get("dispatch_kind").or_else(|| v.get("kind")))
         .and_then(Value::as_str)
         && !kind.is_empty()
+        && event_type != EventType::DynamicCodeEvaluated
     {
         return normalize_dispatch_kind(kind);
     }
@@ -234,8 +256,62 @@ fn infer_dispatch_kind(event_type: EventType, parsed: Option<&Value>) -> String 
         }
         EventType::WasmExecutionOutcome => "wasm_trap".to_owned(),
         EventType::JsDispatchObservation => "js_dispatch".to_owned(),
+        EventType::DynamicCodeEvaluated => "dynamic_code_evaluated".to_owned(),
         _ => "invocation".to_owned(),
     }
+}
+
+fn load_vm_overflow_json(
+    session_dir: &Path,
+    artifact_id: u64,
+    expected_kind: &str,
+    manifest_by_id: &HashMap<u64, ArtifactManifestEntry>,
+    cache: &mut HashMap<String, Option<Value>>,
+) -> Option<Value> {
+    if artifact_id == 0 {
+        return None;
+    }
+    let entry = manifest_by_id.get(&artifact_id)?;
+    if entry.kind != ArtifactKind::Unknown {
+        return None;
+    }
+    let meta_kind = entry
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("kind"))
+        .and_then(Value::as_str);
+    if meta_kind != Some(expected_kind) {
+        return None;
+    }
+    if let Some(cached) = cache.get(&entry.sha256) {
+        return cached.clone();
+    }
+    let loaded = match read_blob_bytes(session_dir, &entry.sha256, MAX_VM_SAMPLE_ARTIFACT_BYTES) {
+        Ok((bytes, false)) => serde_json::from_slice::<Value>(&bytes).ok(),
+        _ => None,
+    };
+    cache.insert(entry.sha256.clone(), loaded.clone());
+    loaded
+}
+
+fn extract_frame_locals(parsed: Option<&Value>) -> Option<BTreeMap<String, Value>> {
+    let obj = parsed?.get("locals")?.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        out.insert(k.clone(), v.clone());
+    }
+    Some(out)
+}
+
+fn extract_stack_top(parsed: Option<&Value>) -> Vec<Value> {
+    parsed
+        .and_then(|v| v.get("stack"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub(crate) fn is_internal_vm_url(url: &str) -> bool {
@@ -314,6 +390,7 @@ pub fn query_vm(
 
     let mut inv_map: BTreeMap<u64, InvAcc> = BTreeMap::new();
     let mut all_obs = Vec::new();
+    let mut overflow_cache: HashMap<String, Option<Value>> = HashMap::new();
 
     for ev in events {
         if !matches!(
@@ -324,18 +401,44 @@ pub fn query_vm(
                 | EventType::JsInvocationStart
                 | EventType::JsInvocationSettle
                 | EventType::JsInvocationRequest
+                | EventType::DynamicCodeEvaluated
         ) {
             continue;
         }
 
-        let parsed = ev
-            .payload_utf8
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let hydrated_overflow = match ev.event_type {
+            EventType::JsDispatchObservation => load_vm_overflow_json(
+                session_dir,
+                ev.artifact_id,
+                "js_dispatch_sample",
+                &manifest_by_id,
+                &mut overflow_cache,
+            ),
+            EventType::DynamicCodeEvaluated => load_vm_overflow_json(
+                session_dir,
+                ev.artifact_id,
+                "dynamic_code_evaluated",
+                &manifest_by_id,
+                &mut overflow_cache,
+            ),
+            _ => None,
+        };
+        let parsed = hydrated_overflow.or_else(|| {
+            ev.payload_utf8
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        });
         let module_hash = parsed
             .as_ref()
-            .and_then(|v| v.get("module_hash").or_else(|| v.get("module_sha256")))
+            .and_then(|v| {
+                v.get("module_hash")
+                    .or_else(|| v.get("module_sha256"))
+                    .or_else(|| v.get("script_sha256"))
+                    .or_else(|| v.get("child_script_sha256"))
+                    .or_else(|| v.get("parent_script_sha256"))
+            })
             .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned);
         let script_url = hydrate_vm_script_url(
             session_dir,
@@ -351,6 +454,8 @@ pub fn query_vm(
             .and_then(|v| v.get("trap"))
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let frame_locals = extract_frame_locals(parsed.as_ref());
+        let stack_top = extract_stack_top(parsed.as_ref());
 
         let canonical_ev_req = if ev.request_id != 0 {
             req_aliases
@@ -407,9 +512,11 @@ pub fn query_vm(
             func_index: parsed
                 .as_ref()
                 .and_then(|v| v.get("func_index").and_then(Value::as_u64)),
-            bytecode_offset: parsed
-                .as_ref()
-                .and_then(|v| v.get("bytecode_offset").and_then(Value::as_u64)),
+            bytecode_offset: parsed.as_ref().and_then(|v| {
+                v.get("bytecode_offset")
+                    .or_else(|| v.get("parent_bytecode_offset"))
+                    .and_then(Value::as_u64)
+            }),
             dispatch_kind: Some(dispatch_kind),
             arm_selector: parsed
                 .as_ref()
@@ -425,6 +532,8 @@ pub fn query_vm(
                 .and_then(|v| v.get("callee_func_index").and_then(Value::as_u64)),
             trap,
             linked_request_ids: linked_reqs.into_iter().collect(),
+            frame_locals,
+            stack_top,
             detail: parsed,
             payload_utf8: ev.payload_utf8,
         };
@@ -584,12 +693,6 @@ pub async fn arm_dispatch_sites(
     control: Option<&ControlTarget>,
 ) -> Result<ArmSitesResponse, ApiError> {
     let meta = read_session_meta(session_dir, session_id);
-    if !meta.wasm_dispatch {
-        return Err(ApiError::Conflict(
-            "wasm_dispatch is not enabled for this session; launch with wasm_dispatch=true"
-                .to_owned(),
-        ));
-    }
 
     let mut merged = if req.replace {
         Vec::new()
@@ -605,6 +708,18 @@ pub async fn arm_dispatch_sites(
 
     for raw in &req.sites {
         validate_sha256(&raw.script_hash)?;
+        if raw.watch_frame_slots.len() > MAX_WATCH_FRAME_SLOTS {
+            return Err(ApiError::BadRequest(format!(
+                "watch_frame_slots length {} exceeds maximum {MAX_WATCH_FRAME_SLOTS}",
+                raw.watch_frame_slots.len()
+            )));
+        }
+        if raw.capture_stack_top > MAX_CAPTURE_STACK_TOP {
+            return Err(ApiError::BadRequest(format!(
+                "capture_stack_top {} exceeds maximum {MAX_CAPTURE_STACK_TOP}",
+                raw.capture_stack_top
+            )));
+        }
         let site_id = match raw.site_id {
             Some(explicit) => explicit,
             None => {
@@ -626,7 +741,24 @@ pub async fn arm_dispatch_sites(
             bytecode_offset: raw.bytecode_offset,
             label: raw.label.clone(),
             sample_budget: raw.sample_budget.clamp(1, 100_000),
+            watch_frame_slots: raw.watch_frame_slots.clone(),
+            capture_stack_top: raw.capture_stack_top,
         });
+    }
+
+    // M7 WP4 hot-arming: allow JsDispatch-only sites even when wasm_dispatch == false.
+    // WasmBrTable / WasmCallIndirect remain strictly gated behind wasm_dispatch == true.
+    let needs_wasm = merged.iter().any(|s| {
+        matches!(
+            s.kind,
+            ArmedSiteKind::WasmBrTable | ArmedSiteKind::WasmCallIndirect
+        )
+    });
+    if !meta.wasm_dispatch && needs_wasm {
+        return Err(ApiError::Conflict(
+            "wasm_dispatch is not enabled for this session; launch with wasm_dispatch=true to arm Wasm sites (JsDispatch hot-arming is allowed without it)"
+                .to_owned(),
+        ));
     }
 
     if merged.len() > MAX_API_ARMED_SITES {
@@ -646,6 +778,8 @@ pub async fn arm_dispatch_sites(
                 script_sha256: s.script_hash.clone(),
                 bytecode_offset: s.bytecode_offset,
                 sample_budget: s.sample_budget,
+                watch_frame_slots: s.watch_frame_slots.clone(),
+                capture_stack_top: s.capture_stack_top,
             })
             .collect();
         // Always send `replace: true` because `specs` is the full authoritative merged set.
@@ -664,6 +798,230 @@ pub async fn arm_dispatch_sites(
         armed_count: merged.len(),
         forwarded_to_browser: forwarded,
         sites: merged,
+    })
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LiftVmTraceRequest {
+    #[serde(alias = "sha256", alias = "script_hash")]
+    pub script_sha256: String,
+    #[serde(default)]
+    pub invocation_id: Option<u64>,
+    #[serde(default)]
+    pub site_id: Option<u32>,
+    #[serde(default)]
+    pub mode: Option<VmLiftMode>,
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiftVmTraceResponse {
+    pub script_sha256: String,
+    pub dispatchers_detected: usize,
+    pub matched_observations: usize,
+    #[serde(flatten)]
+    pub result: VmTraceLiftResult,
+}
+
+fn value_as_i64(v: &Value) -> Option<i64> {
+    if let Some(i) = v.as_i64() {
+        return Some(i);
+    }
+    if let Some(u) = v.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f.fract() == 0.0
+    {
+        return Some(f as i64);
+    }
+    None
+}
+
+fn format_observed_val(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Lifts captured WP4 `JsDispatchObservation` events and/or WP1 static dispatcher ASTs
+/// into readable, effect-folded JavaScript via `foxtrace_deob::lift_vm_dispatch_trace` (WP5).
+pub fn lift_vm_dispatch_trace_for_session(
+    session_dir: &Path,
+    req: &LiftVmTraceRequest,
+) -> Result<LiftVmTraceResponse, ApiError> {
+    validate_sha256(&req.script_sha256)?;
+    let (bytes, truncated) =
+        read_blob_bytes(session_dir, &req.script_sha256, DEFAULT_MAX_INPUT_BYTES)?;
+    if truncated {
+        return Err(ApiError::PayloadTooLarge(
+            "script artifact exceeds maximum VM lift size limit".to_owned(),
+        ));
+    }
+    let source_utf8 = String::from_utf8(bytes).map_err(|_| {
+        ApiError::Unprocessable("target script artifact is not valid UTF-8 JavaScript".to_owned())
+    })?;
+
+    let fast_opts = DeobOptions {
+        pretty_only: true,
+        include_offset_map: false,
+        source_filename: format!("{}.js", &req.script_sha256[..8]),
+        ..DeobOptions::default()
+    };
+    let facts_out = analyze_js_bytes(source_utf8.as_bytes(), &fast_opts)
+        .map_err(|e| ApiError::Unprocessable(format!("failed to parse target JS source: {e}")))?;
+    let dispatchers_detected = facts_out.facts.vm_dispatchers.len();
+
+    let events = load_session_events(session_dir)?;
+    let manifest = load_manifest(session_dir)?;
+    let manifest_by_id = index_manifest_by_id(&manifest);
+    let armed_sites = load_armed_sites(session_dir);
+    let armed_site_ids_for_script: HashSet<u32> = armed_sites
+        .iter()
+        .filter(|s| s.script_hash.eq_ignore_ascii_case(&req.script_sha256))
+        .map(|s| s.site_id)
+        .collect();
+
+    let max_steps = req
+        .max_steps
+        .unwrap_or(MAX_LIFT_TRACE_STEPS)
+        .clamp(1, MAX_LIFT_TRACE_STEPS);
+
+    let mut overflow_cache: HashMap<String, Option<Value>> = HashMap::new();
+    let mut trace: Vec<VmTraceStep> = Vec::new();
+
+    for ev in &events {
+        if ev.event_type != EventType::JsDispatchObservation {
+            continue;
+        }
+        if let Some(want_inv) = req.invocation_id
+            && ev.invocation_id != want_inv
+        {
+            continue;
+        }
+        if let Some(want_site) = req.site_id
+            && ev.site_id != want_site
+        {
+            continue;
+        }
+
+        let parsed = load_vm_overflow_json(
+            session_dir,
+            ev.artifact_id,
+            "js_dispatch_sample",
+            &manifest_by_id,
+            &mut overflow_cache,
+        )
+        .or_else(|| {
+            ev.payload_utf8
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        });
+
+        let ev_sha = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("module_hash")
+                    .or_else(|| v.get("script_sha256"))
+                    .or_else(|| v.get("module_sha256"))
+            })
+            .and_then(Value::as_str);
+
+        let matches_script = match ev_sha {
+            Some(sha) => sha.eq_ignore_ascii_case(&req.script_sha256),
+            None => {
+                (ev.site_id != 0 && armed_site_ids_for_script.contains(&ev.site_id))
+                    || req.site_id.is_some()
+                    || req.invocation_id.is_some()
+            }
+        };
+        if !matches_script {
+            continue;
+        }
+
+        let locals_map = extract_frame_locals(parsed.as_ref());
+        let mut sorted_locals: Vec<(u32, String, &Value)> = Vec::new();
+        if let Some(ref map) = locals_map {
+            for (k, v) in map {
+                let slot_num = k.parse::<u32>().unwrap_or(u32::MAX);
+                sorted_locals.push((slot_num, k.clone(), v));
+            }
+            sorted_locals.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
+
+        let stack_vals = extract_stack_top(parsed.as_ref());
+        let bytecode_offset = parsed
+            .as_ref()
+            .and_then(|v| v.get("bytecode_offset").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let arm_selector = parsed
+            .as_ref()
+            .and_then(|v| v.get("arm_selector").and_then(Value::as_i64));
+
+        let virtual_pc = parsed
+            .as_ref()
+            .and_then(|v| v.get("virtual_pc").and_then(value_as_i64))
+            .or_else(|| sorted_locals.first().and_then(|(_, _, v)| value_as_i64(v)))
+            .unwrap_or(bytecode_offset as i64);
+
+        let virtual_opcode = parsed
+            .as_ref()
+            .and_then(|v| v.get("virtual_opcode").and_then(value_as_i64))
+            .or(arm_selector)
+            .or_else(|| sorted_locals.get(1).and_then(|(_, _, v)| value_as_i64(v)))
+            .or_else(|| stack_vals.first().and_then(value_as_i64))
+            .unwrap_or(0);
+
+        let frame_slots: Vec<String> = sorted_locals
+            .iter()
+            .map(|(_, _, v)| format_observed_val(v))
+            .collect();
+        let stack_top: Vec<String> = stack_vals.iter().map(format_observed_val).collect();
+        let ops: Vec<VmTraceOp> = parsed
+            .as_ref()
+            .and_then(|v| v.get("ops"))
+            .and_then(|o| serde_json::from_value::<Vec<VmTraceOp>>(o.clone()).ok())
+            .unwrap_or_default();
+
+        trace.push(VmTraceStep {
+            step_index: trace.len() as u64,
+            virtual_pc,
+            virtual_opcode,
+            frame_slots,
+            stack_top,
+            ops,
+        });
+        if trace.len() >= max_steps {
+            break;
+        }
+    }
+
+    let matched_observations = trace.len();
+    let mode = req.mode.unwrap_or(if matched_observations > 0 {
+        VmLiftMode::Hybrid
+    } else {
+        VmLiftMode::SymbolicHandlers
+    });
+
+    let lift_req = VmTraceLiftRequest {
+        mode,
+        function_name: Some(format!("lifted_vm_{}", &req.script_sha256[..8])),
+        dispatcher_source: Some(source_utf8),
+        trace,
+        max_steps,
+    };
+
+    let result = lift_vm_dispatch_trace(&lift_req)
+        .map_err(|e| ApiError::Unprocessable(format!("VM trace lifting failed: {e}")))?;
+
+    Ok(LiftVmTraceResponse {
+        script_sha256: req.script_sha256.clone(),
+        dispatchers_detected,
+        matched_observations,
+        result,
     })
 }
 

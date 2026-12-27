@@ -304,3 +304,234 @@ async fn recorder_service_pipe_ring_drain_wrong_token_and_summary() -> Result<()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn ftrec_kind7_monomorphic_extraction_and_polymorphic_exclusion() -> Result<(), Box<dyn Error>> {
+    use foxtrace_recorder::extract_ftrec_replay_context;
+
+    let (dir, _) = temp_dir_and_pipe("kind7")?;
+    let rec_dir = dir.join("recording");
+    let tmp_dir = rec_dir.join(".tmp");
+    let session_id = 0x5566_7788u64;
+    let sha = "a".repeat(64);
+
+    let file_hdr = RecordingFileHeader::new(session_id, 100, 1, RecordingMode::Complete, 1000);
+    let mut writer = FtrecWriter::create(&tmp_dir, file_hdr, Some(1024 * 1024))?;
+
+    // 1. Monomorphic call site with explicit byte span
+    let p1 = format!(
+        r#"{{"script_sha256":"{sha}","bytecode_offset":12,"byte_start":10,"byte_end":18,"value":"token_v1"}}"#
+    );
+    let c1 = RecordingChunkHeader::new(
+        RecordingChunkKind::CallSiteMonomorphicValue,
+        p1.len() as u32,
+        1,
+        1010,
+        7,
+        12,
+    );
+    assert!(writer.append_chunk(&c1, p1.as_bytes())?);
+
+    // 2. Polymorphic call site (same span observed with two distinct values -> must be excluded)
+    let p2a = format!(
+        r#"{{"script_sha256":"{sha}","bytecode_offset":24,"byte_start":30,"byte_end":38,"value":"first"}}"#
+    );
+    let c2a = RecordingChunkHeader::new(
+        RecordingChunkKind::CallSiteMonomorphicValue,
+        p2a.len() as u32,
+        2,
+        1020,
+        7,
+        24,
+    );
+    assert!(writer.append_chunk(&c2a, p2a.as_bytes())?);
+
+    let p2b = format!(
+        r#"{{"script_sha256":"{sha}","bytecode_offset":24,"byte_start":30,"byte_end":38,"value":"second","polymorphic":true}}"#
+    );
+    let c2b = RecordingChunkHeader::new(
+        RecordingChunkKind::CallSiteMonomorphicValue,
+        p2b.len() as u32,
+        3,
+        1030,
+        7,
+        24,
+    );
+    assert!(writer.append_chunk(&c2b, p2b.as_bytes())?);
+
+    // 3. Cross-offset polymorphic conflict on the SAME source byte span (byte_start=50, byte_end=58)
+    //    at two different bytecode_offsets -> must poison the span and exclude it.
+    let p3a = format!(
+        r#"{{"script_sha256":"{sha}","bytecode_offset":40,"byte_start":50,"byte_end":58,"value":"branch_a"}}"#
+    );
+    let c3a = RecordingChunkHeader::new(
+        RecordingChunkKind::CallSiteMonomorphicValue,
+        p3a.len() as u32,
+        4,
+        1040,
+        7,
+        40,
+    );
+    assert!(writer.append_chunk(&c3a, p3a.as_bytes())?);
+
+    let p3b = format!(
+        r#"{{"script_sha256":"{sha}","bytecode_offset":48,"byte_start":50,"byte_end":58,"value":"branch_b"}}"#
+    );
+    let c3b = RecordingChunkHeader::new(
+        RecordingChunkKind::CallSiteMonomorphicValue,
+        p3b.len() as u32,
+        5,
+        1045,
+        7,
+        48,
+    );
+    assert!(writer.append_chunk(&c3b, p3b.as_bytes())?);
+
+    // 4. Bytecode-offset-only chunk without source byte spans -> recorded, skipped in facts
+    let p4 = format!(r#"{{"script_sha256":"{sha}","bytecode_offset":96,"value":"bc_only"}}"#);
+    let c4 = RecordingChunkHeader::new(
+        RecordingChunkKind::CallSiteMonomorphicValue,
+        p4.len() as u32,
+        6,
+        1050,
+        7,
+        96,
+    );
+    assert!(writer.append_chunk(&c4, p4.as_bytes())?);
+
+    // 5. Real Firefox WP4 12-byte LE binary ExternalInput chunks: tags 1 (Date.now), 2 (Math.random), 3 (performance.now)
+    for (seq, (tag, val)) in (7u64..).zip([
+        (1u32, 1_766_728_123_000.0f64),
+        (2u32, 0.375f64),
+        (3u32, 42.5f64),
+    ]) {
+        let mut bin = [0u8; 12];
+        bin[..4].copy_from_slice(&tag.to_le_bytes());
+        bin[4..].copy_from_slice(&val.to_le_bytes());
+        let ch = RecordingChunkHeader::new(
+            RecordingChunkKind::ExternalInput,
+            12,
+            seq,
+            1050 + seq * 10,
+            7,
+            tag,
+        );
+        assert!(writer.append_chunk(&ch, &bin)?);
+    }
+
+    let ftrec_path = rec_dir.join("rec-p100-t1-000001.ftrec");
+    let (sum, kinds, _) = writer.finalize(&ftrec_path)?;
+    assert!(sum.verified);
+    assert_eq!(kinds.call_site_monomorphic_value, 6);
+    assert_eq!(kinds.external_input, 3);
+
+    let ctx = extract_ftrec_replay_context(&dir)?;
+    assert!(ctx.all_verified);
+    assert_eq!(ctx.kind_counts.call_site_monomorphic_value, 6);
+    assert_eq!(ctx.external_inputs.len(), 3);
+    assert_eq!(
+        ctx.external_inputs[0]
+            .payload_json
+            .as_ref()
+            .and_then(|v| v.get("input"))
+            .and_then(|v| v.as_str()),
+        Some("Date.now")
+    );
+    assert_eq!(
+        ctx.external_inputs[1]
+            .payload_json
+            .as_ref()
+            .and_then(|v| v.get("input"))
+            .and_then(|v| v.as_str()),
+        Some("Math.random")
+    );
+    assert_eq!(
+        ctx.external_inputs[2]
+            .payload_json
+            .as_ref()
+            .and_then(|v| v.get("input"))
+            .and_then(|v| v.as_str()),
+        Some("performance.now")
+    );
+
+    let facts = ctx.monomorphic_facts_for_script(&sha);
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0].byte_start, 10);
+    assert_eq!(facts[0].byte_end, 18);
+    assert_eq!(facts[0].literal_json, "\"token_v1\"");
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn verify_and_bisect_deob_isolates_faults_in_o_log_n() -> Result<(), Box<dyn Error>> {
+    use foxtrace_deob::{DeobLevel, DeobOptions};
+    use foxtrace_recorder::{verify_and_bisect_deob, ReplayComparison};
+
+    // Build a synthetic 64-function bundle where every function has a switch($pc) state machine
+    // that StructuredClean collapses unless its FunctionId is pinned in skip_aggressive_fn_ids.
+    let mut bundle = String::new();
+    for i in 0..64u32 {
+        bundle.push_str(&format!(
+            "function fn_{i}(x) {{ let r = 0; let pc = 0; for (;;) {{ switch (pc) {{ case 0: r = x + {i}; pc = 1; break; case 1: return r; }} }} }}\n"
+        ));
+    }
+
+    let opts = DeobOptions {
+        level: DeobLevel::StructuredClean,
+        include_offset_map: false,
+        ..DeobOptions::default()
+    };
+
+    // Single-fault case: suppose fn_37 must preserve its switch($pc) body to pass parity.
+    let report_one = verify_and_bisect_deob(bundle.as_bytes(), &opts, |code| {
+        let fn37_section = code
+            .split("function fn_37")
+            .nth(1)
+            .and_then(|s| s.split("function fn_38").next())
+            .unwrap_or("");
+        Ok(ReplayComparison {
+            matched: fn37_section.contains("switch"),
+            diff_summary: Some("fn_37 switch collapsed".to_owned()),
+        })
+    })?;
+
+    assert!(report_one.verified);
+    assert_eq!(report_one.total_functions, 64);
+    assert_eq!(report_one.pinned_fn_ids, vec![37]);
+    // 1 full + 1 baseline + 6 binary search + 1 final verify = 9 <= 12 (2 * ceil(log2(64)))
+    assert!(
+        report_one.bisection_runs <= 12,
+        "expected O(log N) <= 12 runs, got {}",
+        report_one.bisection_runs
+    );
+
+    // Dual-fault case: both fn_11 and fn_49 diverge under StructuredClean.
+    let report_two = verify_and_bisect_deob(bundle.as_bytes(), &opts, |code| {
+        let has_switch = |idx: u32| -> bool {
+            let start = format!("function fn_{idx}");
+            let end = format!("function fn_{}", idx + 1);
+            code.split(&start)
+                .nth(1)
+                .and_then(|s| s.split(&end).next())
+                .is_some_and(|body| body.contains("switch"))
+        };
+        Ok(ReplayComparison {
+            matched: has_switch(11) && has_switch(49),
+            diff_summary: Some("fn_11 or fn_49 diverged".to_owned()),
+        })
+    })?;
+
+    assert!(report_two.verified);
+    assert_eq!(report_two.total_functions, 64);
+    assert_eq!(report_two.pinned_fn_ids, vec![11, 49]);
+    // 1 full + 1 baseline + 6 (fault 49) + 1 check + 6 (fault 11) + 1 final = 16
+    assert!(
+        report_two.bisection_runs <= 18,
+        "expected O(k log N) <= 18 runs for 2 faults, got {}",
+        report_two.bisection_runs
+    );
+
+    Ok(())
+}

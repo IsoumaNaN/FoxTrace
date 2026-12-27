@@ -1,23 +1,29 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use foxtrace_deob::{DEFAULT_MAX_INPUT_BYTES, DeobOptions, DeobOutput, analyze_js_bytes};
+use foxtrace_deob::{
+    DEFAULT_MAX_INPUT_BYTES, DeobLevel, DeobOptions, DeobOutput, MonomorphicCallSiteFact,
+    SpanRange, analyze_js_bytes,
+};
 use foxtrace_proto::artifact::{ArtifactKind, ArtifactManifestEntry};
+use foxtrace_proto::event::EventType;
+use foxtrace_recorder::extract_ftrec_replay_context;
 use regex::RegexBuilder;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::ApiError;
 use crate::security::{atomic_write_json, validate_sha256};
-use crate::store::{load_manifest, read_blob_bytes};
+use crate::store::{index_manifest_by_id, load_manifest, load_session_events, read_blob_bytes};
 
 const MAX_SOURCE_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 const MAX_DEOB_STDOUT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SNIPPETS_PER_SOURCE: usize = 10;
 const MAX_REGEX_COMPILED_SIZE: usize = 2 * 1024 * 1024;
+const MAX_SELF_REFLECTION_BLOB_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SourcesQuery {
@@ -99,6 +105,12 @@ pub struct DeobfuscateRequest {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub pretty_only: bool,
+    #[serde(default)]
+    pub level: Option<DeobLevel>,
+    #[serde(default)]
+    pub skip_aggressive_fn_ids: Vec<u32>,
+    #[serde(default)]
+    pub use_runtime_oracle: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +166,130 @@ fn derived_deob_path(session_dir: &Path, sha256: &str) -> std::path::PathBuf {
         .join("derived")
         .join("deob")
         .join(format!("{sha256}.json"))
+}
+
+fn deob_level_str(level: DeobLevel) -> &'static str {
+    match level {
+        DeobLevel::PrettyOnly => "pretty_only",
+        DeobLevel::SafeAst => "safe_ast",
+        DeobLevel::SsaFold => "ssa_fold",
+        DeobLevel::StructuredClean => "structured_clean",
+    }
+}
+
+fn derived_deob_path_for_level(
+    session_dir: &Path,
+    sha256: &str,
+    level: DeobLevel,
+) -> std::path::PathBuf {
+    match level {
+        DeobLevel::SafeAst => derived_deob_path(session_dir, sha256),
+        other => session_dir
+            .join("derived")
+            .join("deob")
+            .join(format!("{sha256}.{}.json", deob_level_str(other))),
+    }
+}
+
+fn effective_deob_level(req: &DeobfuscateRequest) -> DeobLevel {
+    if req.pretty_only {
+        DeobLevel::PrettyOnly
+    } else {
+        req.level.unwrap_or(DeobLevel::SafeAst)
+    }
+}
+
+fn gather_runtime_deob_hints(
+    session_dir: &Path,
+    sha256: &str,
+) -> (Vec<SpanRange>, Vec<MonomorphicCallSiteFact>) {
+    let mut span_set: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut probe_cache: HashMap<String, Option<Value>> = HashMap::new();
+
+    if let Ok(events) = load_session_events(session_dir) {
+        let manifest_by_id = load_manifest(session_dir)
+            .map(|m| index_manifest_by_id(&m))
+            .unwrap_or_default();
+
+        for ev in &events {
+            if ev.event_type != EventType::SelfReflectionProbe {
+                continue;
+            }
+            let hydrated = if ev.artifact_id != 0
+                && let Some(entry) = manifest_by_id.get(&ev.artifact_id)
+                && entry.kind == ArtifactKind::Unknown
+                && entry
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("self_reflection_probe")
+            {
+                if let Some(cached) = probe_cache.get(&entry.sha256) {
+                    cached.clone()
+                } else {
+                    let loaded = match read_blob_bytes(
+                        session_dir,
+                        &entry.sha256,
+                        MAX_SELF_REFLECTION_BLOB_BYTES,
+                    ) {
+                        Ok((bytes, false)) => serde_json::from_slice::<Value>(&bytes).ok(),
+                        _ => None,
+                    };
+                    probe_cache.insert(entry.sha256.clone(), loaded.clone());
+                    loaded
+                }
+            } else {
+                None
+            };
+
+            let parsed = hydrated.or_else(|| {
+                ev.payload_utf8
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            });
+            let Some(val) = parsed else {
+                continue;
+            };
+            let target_sha = val
+                .get("target_script_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !target_sha.eq_ignore_ascii_case(sha256) {
+                continue;
+            }
+            let start = val
+                .get("target_start")
+                .or_else(|| val.get("start"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let end = val
+                .get("target_end")
+                .or_else(|| val.get("end"))
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            if let (Some(s), Some(e)) = (start, end)
+                && s < e
+            {
+                span_set.insert((s, e));
+            }
+        }
+    }
+
+    let self_reflection_spans: Vec<SpanRange> = span_set
+        .into_iter()
+        .map(|(start, end)| SpanRange { start, end })
+        .collect();
+
+    let runtime_call_values = if session_dir.join("recording").is_dir() {
+        extract_ftrec_replay_context(session_dir)
+            .map(|ctx| ctx.monomorphic_facts_for_script(sha256))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    (self_reflection_spans, runtime_call_values)
 }
 
 fn trim_snippet(line: &str) -> String {
@@ -354,7 +490,8 @@ pub fn get_source_detail(
 }
 
 /// Runs `foxtrace-deob` non-destructively on a captured JS blob and caches the output
-/// under `<session_dir>/derived/deob/<sha256>.json`. Never modifies `blobs/`.
+/// under `<session_dir>/derived/deob/<sha256>.json` (or `<sha256>.<level>.json` for non-default
+/// levels when `skip_aggressive_fn_ids` is empty). Never modifies `blobs/`.
 pub fn deobfuscate_source(
     session_dir: &Path,
     sha256: &str,
@@ -362,10 +499,14 @@ pub fn deobfuscate_source(
     deob_exe: Option<&Path>,
 ) -> Result<DeobfuscateResponse, ApiError> {
     validate_sha256(sha256)?;
-    let cache_path = derived_deob_path(session_dir, sha256);
+    let level = effective_deob_level(req);
+    let use_runtime_oracle = req.use_runtime_oracle.unwrap_or(true);
+    let can_cache =
+        level != DeobLevel::PrettyOnly && req.skip_aggressive_fn_ids.is_empty() && use_runtime_oracle;
+    let cache_path = derived_deob_path_for_level(session_dir, sha256, level);
 
     if !req.force
-        && !req.pretty_only
+        && can_cache
         && let Ok(raw) = fs::read_to_string(&cache_path)
         && let Ok(cached) = serde_json::from_str::<DeobOutput>(&raw)
     {
@@ -383,21 +524,38 @@ pub fn deobfuscate_source(
         ));
     }
 
+    let (self_reflection_spans, runtime_call_values) =
+        if use_runtime_oracle && level != DeobLevel::PrettyOnly {
+            gather_runtime_deob_hints(session_dir, sha256)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+    let has_in_process_hints = !self_reflection_spans.is_empty()
+        || !runtime_call_values.is_empty()
+        || !req.skip_aggressive_fn_ids.is_empty();
+
     let timeout_ms = req.timeout_ms.unwrap_or(10_000).clamp(500, 60_000);
-    let output = if let Some(exe) = deob_exe.filter(|p| p.is_file()) {
-        run_deob_subprocess(exe, &bytes, timeout_ms, req.pretty_only)?
+    let output = if !has_in_process_hints
+        && let Some(exe) = deob_exe.filter(|p| p.is_file())
+    {
+        run_deob_subprocess(exe, &bytes, timeout_ms, level)?
     } else {
         let opts = DeobOptions {
             max_bytes: DEFAULT_MAX_INPUT_BYTES,
             source_filename: format!("{sha256}.js"),
-            pretty_only: req.pretty_only,
+            pretty_only: level == DeobLevel::PrettyOnly,
+            level,
+            runtime_call_values,
+            self_reflection_spans,
+            skip_aggressive_fn_ids: req.skip_aggressive_fn_ids.iter().copied().collect(),
             ..DeobOptions::default()
         };
         analyze_js_bytes(&bytes, &opts)
             .map_err(|e| ApiError::Unprocessable(format!("deobfuscation failed: {e}")))?
     };
 
-    if !req.pretty_only {
+    if can_cache {
         atomic_write_json(&cache_path, &output)?;
     }
 
@@ -412,7 +570,7 @@ fn run_deob_subprocess(
     exe: &Path,
     bytes: &[u8],
     timeout_ms: u64,
-    pretty_only: bool,
+    level: DeobLevel,
 ) -> Result<DeobOutput, ApiError> {
     let mut cmd = Command::new(exe);
     #[cfg(windows)]
@@ -423,8 +581,10 @@ fn run_deob_subprocess(
     cmd.arg("--timeout-ms")
         .arg(timeout_ms.to_string())
         .arg("--max-bytes")
-        .arg(DEFAULT_MAX_INPUT_BYTES.to_string());
-    if pretty_only {
+        .arg(DEFAULT_MAX_INPUT_BYTES.to_string())
+        .arg("--level")
+        .arg(deob_level_str(level));
+    if level == DeobLevel::PrettyOnly {
         cmd.arg("--pretty-only");
     }
     let mut child = cmd

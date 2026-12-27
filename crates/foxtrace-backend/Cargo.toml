@@ -16,6 +16,7 @@ clap.workspace = true
 flate2 = "1.1.11"
 foxtrace-deob = { path = "../foxtrace-deob" }
 foxtrace-proto = { path = "../foxtrace-proto" }
+foxtrace-recorder = { path = "../foxtrace-recorder" }
 hex.workspace = true
 percent-encoding = "2.3.2"
 regex = "1.13.2"

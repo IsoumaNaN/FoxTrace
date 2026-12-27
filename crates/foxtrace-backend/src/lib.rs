@@ -8,6 +8,7 @@ pub mod debugger;
 pub mod error;
 pub mod fingerprints;
 pub mod flow;
+pub mod harness;
 pub mod recording;
 pub mod security;
 pub mod sources;
@@ -34,22 +35,31 @@ mod tests {
     use axum::http::{Method, Request, StatusCode};
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use foxtrace_deob::{DeobLevel, DeobOptions, VmLiftMode, analyze_js};
     use foxtrace_proto::artifact::{ArtifactKind, ArtifactManifestEntry};
+    use foxtrace_proto::control::ArmedSiteKind;
     use foxtrace_proto::event::{EventCategory, EventFlags, EventType, StoredEvent};
+    use foxtrace_proto::recording::{
+        RecordingChunkHeader, RecordingChunkKind, RecordingFileHeader, RecordingMode,
+    };
+    use foxtrace_recorder::FtrecWriter;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
     use tower::ServiceExt;
 
+    use crate::ApiError;
     use crate::api::{AppState, build_router};
     use crate::backend_detect::load_rules;
     use crate::fingerprints::{FingerprintQuery, query_fingerprints};
     use crate::flow::{build_flow_graph, trace_request_lineage};
+    use crate::harness::{ExportGoldenVectorRequest, export_golden_vector_harness};
     use crate::security::{
         is_allowed_loopback_origin, validate_loopback_host, validate_session_id, validate_sha256,
     };
     use crate::sources::{
-        SourcesQuery, is_browser_internal_source_url, list_and_search_sources,
+        DeobfuscateRequest, SourcesQuery, deobfuscate_source, is_browser_internal_source_url,
+        list_and_search_sources,
     };
     use crate::supervisor::{
         BROWSER_GRACEFUL_SHUTDOWN_MS, SessionSupervisor, SupervisorConfig, build_browser_launch_args,
@@ -59,7 +69,10 @@ mod tests {
         TrafficQuery, decompress_bounded, get_request_detail, is_sensitive_header,
         is_sensitive_key, query_traffic,
     };
-    use crate::vm::{VmQuery, query_vm};
+    use crate::vm::{
+        ArmSiteInput, ArmSitesRequest, LiftVmTraceRequest, VmQuery, arm_dispatch_sites,
+        lift_vm_dispatch_trace_for_session, query_vm,
+    };
     use crate::wasm::{WasmRunRequest, WasmTypedVal, run_wasm_bytes};
 
     fn write_blob(session_dir: &Path, bytes: &[u8]) -> String {
@@ -2120,5 +2133,713 @@ function fetchToken() {
                 .iter()
                 .any(|s| s.starts_with("[deob] L1:") && s.contains("secret_endpoint_marker"))
         );
+    }
+
+    #[tokio::test]
+    async fn m7_js_hot_arming_watch_slots_overflow_hydration_and_wasm_409_gate() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_m7_hotarm");
+        fs::create_dir_all(&sdir).expect("mkdir");
+        fs::write(
+            sdir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "id": "s_m7_hotarm",
+                "session_id_num": 701,
+                "wasm_dispatch": false
+            }))
+            .expect("session json"),
+        )
+        .expect("write session.json");
+
+        let script_sha = "b".repeat(64);
+        let child_sha = "c".repeat(64);
+
+        // 1. JsDispatch hot-arming succeeds even with wasm_dispatch=false, preserving watch_frame_slots + capture_stack_top
+        let js_req = ArmSitesRequest {
+            sites: vec![ArmSiteInput {
+                site_id: Some(7),
+                kind: ArmedSiteKind::JsDispatch,
+                script_hash: script_sha.clone(),
+                bytecode_offset: 96,
+                label: "vm_loop".to_owned(),
+                sample_budget: 256,
+                watch_frame_slots: vec![0, 2],
+                capture_stack_top: 2,
+            }],
+            replace: true,
+        };
+        let armed = arm_dispatch_sites(&sdir, "s_m7_hotarm", &js_req, None)
+            .await
+            .expect("JsDispatch hot-arming must succeed without wasm_dispatch");
+        assert!(armed.ok);
+        assert_eq!(armed.armed_count, 1);
+        assert_eq!(armed.sites[0].watch_frame_slots, vec![0, 2]);
+        assert_eq!(armed.sites[0].capture_stack_top, 2);
+
+        // 2. WasmBrTable still fails closed with 409 Conflict when wasm_dispatch=false
+        let wasm_req = ArmSitesRequest {
+            sites: vec![ArmSiteInput {
+                site_id: Some(8),
+                kind: ArmedSiteKind::WasmBrTable,
+                script_hash: script_sha.clone(),
+                bytecode_offset: 16,
+                label: "wasm_br".to_owned(),
+                sample_budget: 64,
+                watch_frame_slots: Vec::new(),
+                capture_stack_top: 0,
+            }],
+            replace: true,
+        };
+        let err = arm_dispatch_sites(&sdir, "s_m7_hotarm", &wasm_req, None)
+            .await
+            .expect_err("Wasm arming must fail with Conflict when wasm_dispatch=false");
+        assert!(matches!(err, ApiError::Conflict(_)));
+
+        // 3. Bounds validation rejects >8 watch_frame_slots and >4 capture_stack_top
+        let bad_slots = ArmSitesRequest {
+            sites: vec![ArmSiteInput {
+                site_id: Some(9),
+                kind: ArmedSiteKind::JsDispatch,
+                script_hash: script_sha.clone(),
+                bytecode_offset: 16,
+                label: "bad".to_owned(),
+                sample_budget: 64,
+                watch_frame_slots: vec![0, 1, 2, 3, 4, 5, 6, 7, 8],
+                capture_stack_top: 0,
+            }],
+            replace: true,
+        };
+        assert!(matches!(
+            arm_dispatch_sites(&sdir, "s_m7_hotarm", &bad_slots, None).await,
+            Err(ApiError::BadRequest(_))
+        ));
+
+        let bad_stack = ArmSitesRequest {
+            sites: vec![ArmSiteInput {
+                site_id: Some(10),
+                kind: ArmedSiteKind::JsDispatch,
+                script_hash: script_sha.clone(),
+                bytecode_offset: 16,
+                label: "bad_stack".to_owned(),
+                sample_budget: 64,
+                watch_frame_slots: Vec::new(),
+                capture_stack_top: 5,
+            }],
+            replace: true,
+        };
+        assert!(matches!(
+            arm_dispatch_sites(&sdir, "s_m7_hotarm", &bad_stack, None).await,
+            Err(ApiError::BadRequest(_))
+        ));
+
+        // 4. query_vm hydrates js_dispatch_sample and dynamic_code_evaluated overflow artifacts
+        let sample_blob = serde_json::to_vec(&json!({
+            "module_hash": script_sha,
+            "bytecode_offset": 96,
+            "arm_selector": 4,
+            "locals": { "0": 12, "2": "op_tag" },
+            "stack": [99, "top_str"]
+        }))
+        .expect("sample json");
+        let sample_sha = write_blob(&sdir, &sample_blob);
+
+        let dyn_blob = serde_json::to_vec(&json!({
+            "child_script_sha256": child_sha,
+            "parent_script_sha256": script_sha,
+            "parent_bytecode_offset": 210,
+            "is_indirect_eval": true,
+            "kind": "eval"
+        }))
+        .expect("dyn json");
+        let dyn_sha = write_blob(&sdir, &dyn_blob);
+
+        let manifest = [
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 701,
+                artifact_id: 401,
+                creator_event_id: 1,
+                request_id: 0,
+                kind: ArtifactKind::Unknown,
+                sha256: sample_sha.clone(),
+                byte_length: sample_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{sample_sha}.bin", &sample_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "kind": "js_dispatch_sample" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 701,
+                artifact_id: 402,
+                creator_event_id: 2,
+                request_id: 0,
+                kind: ArtifactKind::Unknown,
+                sha256: dyn_sha.clone(),
+                byte_length: dyn_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{dyn_sha}.bin", &dyn_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "kind": "dynamic_code_evaluated" })),
+            },
+        ];
+        fs::write(
+            sdir.join("manifest.jsonl"),
+            manifest
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write manifest");
+
+        let mut e1 = base_event(
+            1,
+            EventCategory::Vm,
+            EventType::JsDispatchObservation,
+            Some(r#"{"bytecode_offset":96}"#),
+        );
+        e1.artifact_id = 401;
+        e1.site_id = 7;
+        e1.invocation_id = 55;
+
+        let mut e2 = base_event(
+            2,
+            EventCategory::Vm,
+            EventType::DynamicCodeEvaluated,
+            Some(r#"{"is_indirect_eval":true}"#),
+        );
+        e2.artifact_id = 402;
+        e2.invocation_id = 55;
+
+        fs::write(
+            sdir.join("events.jsonl"),
+            [e1, e2]
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write events");
+
+        let vm_res = query_vm(&sdir, "s_m7_hotarm", &VmQuery::default()).expect("query_vm");
+        assert_eq!(vm_res.total, 2);
+        let js_obs = vm_res
+            .observations
+            .iter()
+            .find(|o| o.event_type == EventType::JsDispatchObservation)
+            .expect("js obs");
+        assert_eq!(js_obs.arm_selector, Some(4));
+        assert_eq!(
+            js_obs
+                .frame_locals
+                .as_ref()
+                .and_then(|m| m.get("0"))
+                .and_then(Value::as_i64),
+            Some(12)
+        );
+        assert_eq!(js_obs.stack_top.len(), 2);
+
+        let dyn_obs = vm_res
+            .observations
+            .iter()
+            .find(|o| o.event_type == EventType::DynamicCodeEvaluated)
+            .expect("dyn obs");
+        assert_eq!(dyn_obs.dispatch_kind.as_deref(), Some("dynamic_code_evaluated"));
+        assert_eq!(dyn_obs.module_hash.as_deref(), Some(child_sha.as_str()));
+        assert_eq!(dyn_obs.bytecode_offset, Some(210));
+    }
+
+    #[test]
+    fn m7_runtime_guided_deobfuscate_self_reflection_and_ftrec_oracle() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sdir = tmp.path().join("s_m7_deob");
+        let rec_dir = sdir.join("recording");
+        fs::create_dir_all(rec_dir.join(".tmp")).expect("mkdir");
+
+        let guarded_fn = "function runtimeGuarded() { const a = 1 + 2; return a; }";
+        let normal_fn = "function collapsible(x) { let r = 0; let pc = 0; for (;;) { switch (pc) { case 0: r = x + 1; pc = 1; break; case 1: return r; } } }";
+        let tail_call = "const secret = opaqueLookup(7);";
+        let js_src = format!("{guarded_fn}\n{normal_fn}\n{tail_call}\n");
+
+        let guarded_start = js_src.find(guarded_fn).expect("guarded start") as u32;
+        let guarded_end = guarded_start + guarded_fn.len() as u32;
+        let call_start = js_src.find("opaqueLookup(7)").expect("call start") as u32;
+        let call_end = call_start + "opaqueLookup(7)".len() as u32;
+
+        let js_sha = write_blob(&sdir, js_src.as_bytes());
+
+        // Spill SelfReflectionProbe JSON to an overflow artifact to test artifact hydration.
+        let sr_blob = serde_json::to_vec(&json!({
+            "probe": "fn_to_string",
+            "target_script_sha256": js_sha,
+            "target_start": guarded_start,
+            "target_end": guarded_end,
+            "has_newlines": false
+        }))
+        .expect("sr blob");
+        let sr_sha = write_blob(&sdir, &sr_blob);
+
+        let manifest = [
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 702,
+                artifact_id: 1,
+                creator_event_id: 1,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: js_sha.clone(),
+                byte_length: js_src.len() as u64,
+                blob_rel_path: format!("blobs/{}/{js_sha}.bin", &js_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "https://app.example.test/runtime_oracle.js" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 702,
+                artifact_id: 2,
+                creator_event_id: 2,
+                request_id: 0,
+                kind: ArtifactKind::Unknown,
+                sha256: sr_sha.clone(),
+                byte_length: sr_blob.len() as u64,
+                blob_rel_path: format!("blobs/{}/{sr_sha}.bin", &sr_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "kind": "self_reflection_probe" })),
+            },
+        ];
+        fs::write(
+            sdir.join("manifest.jsonl"),
+            manifest
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write manifest");
+
+        let mut sr_ev = base_event(
+            2,
+            EventCategory::Runtime,
+            EventType::SelfReflectionProbe,
+            Some(r#"{"probe":"fn_to_string"}"#),
+        );
+        sr_ev.artifact_id = 2;
+        fs::write(
+            sdir.join("events.jsonl"),
+            serde_json::to_string(&sr_ev).expect("sr ev"),
+        )
+        .expect("write events");
+
+        // Write verified .ftrec with kind-7 CallSiteMonomorphicValue chunk for opaqueLookup(7).
+        let hdr = RecordingFileHeader::new(702, 10, 1, RecordingMode::Complete, 1000);
+        let mut writer = FtrecWriter::create(&rec_dir.join(".tmp"), hdr, Some(1024 * 1024))
+            .expect("ftrec writer");
+        let chunk_payload = serde_json::to_vec(&json!({
+            "script_sha256": js_sha,
+            "bytecode_offset": 44,
+            "byte_start": call_start,
+            "byte_end": call_end,
+            "value": "oracle_resolved_val"
+        }))
+        .expect("chunk json");
+        let ch = RecordingChunkHeader::new(
+            RecordingChunkKind::CallSiteMonomorphicValue,
+            chunk_payload.len() as u32,
+            1,
+            1010,
+            1,
+            44,
+        );
+        writer
+            .append_chunk(&ch, &chunk_payload)
+            .expect("append chunk");
+        writer
+            .finalize(&rec_dir.join("rec-p10-t1-000001.ftrec"))
+            .expect("finalize ftrec");
+
+        let req = DeobfuscateRequest {
+            force: false,
+            timeout_ms: Some(10_000),
+            pretty_only: false,
+            level: Some(DeobLevel::StructuredClean),
+            skip_aggressive_fn_ids: Vec::new(),
+            use_runtime_oracle: Some(true),
+        };
+        let res = deobfuscate_source(&sdir, &js_sha, &req, None).expect("deobfuscate");
+        assert!(!res.cached);
+        assert!(
+            res.output.deobfuscated_code.contains(guarded_fn),
+            "runtime SelfReflectionProbe must preserve guarded fn verbatim:\n{}",
+            res.output.deobfuscated_code
+        );
+        assert!(
+            res.output
+                .deobfuscated_code
+                .contains("const secret = \"oracle_resolved_val\";"),
+            "ftrec CallSiteMonomorphicValue must replace opaque call:\n{}",
+            res.output.deobfuscated_code
+        );
+        assert!(
+            !res.output.deobfuscated_code.contains("switch (pc)"),
+            "StructuredClean must collapse non-guarded switch($pc):\n{}",
+            res.output.deobfuscated_code
+        );
+
+        // Non-default level caches separately to <sha>.structured_clean.json
+        assert!(
+            sdir.join("derived")
+                .join("deob")
+                .join(format!("{js_sha}.structured_clean.json"))
+                .is_file()
+        );
+        assert!(!sdir.join("derived").join("deob").join(format!("{js_sha}.json")).is_file());
+
+        // Second call hits structured_clean cache
+        let cached_res = deobfuscate_source(&sdir, &js_sha, &req, None).expect("cached");
+        assert!(cached_res.cached);
+    }
+
+    #[tokio::test]
+    async fn m7_lift_vm_dispatch_trace_and_export_golden_vector_harness() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sessions_dir = tmp.path().join("sessions");
+        let session_id = "s_m7_wp56";
+        let sdir = sessions_dir.join(session_id);
+        let rec_dir = sdir.join("recording");
+        fs::create_dir_all(rec_dir.join(".tmp")).expect("mkdir");
+
+        fs::write(
+            sdir.join("session.json"),
+            serde_json::to_vec(&json!({
+                "id": session_id,
+                "session_id_num": 703,
+                "wasm_dispatch": true,
+                "recording_mode": "complete"
+            }))
+            .expect("session json"),
+        )
+        .expect("write session.json");
+
+        let vm_script = r#"
+function runVm(code, state) {
+    let ip = 0;
+    while (ip < code.length) {
+        const op = code[ip++];
+        switch (op) {
+            case 1:
+                state.acc = state.acc ^ 0x5a;
+                break;
+            case 2:
+                state.acc = state.acc + 1;
+                break;
+            default:
+                return state.acc;
+        }
+    }
+}
+function sendPayload() {
+    const r = Math.random();
+    const v = runVm([1, 2, 0], { acc: 7 });
+    return fetch("https://api.example.test/v1/submit?sig=" + v + "&r=" + r, {
+        method: "POST",
+        headers: { "x-trace-test": "alpha" },
+        body: "{\"ok\":true}"
+    });
+}
+"#;
+        let vm_sha = write_blob(&sdir, vm_script.as_bytes());
+        let req_hdrs = serde_json::to_vec(&json!({
+            "__url": "https://api.example.test/v1/submit?sig=94&r=0.25",
+            "__method": "POST",
+            "x-trace-test": "alpha"
+        }))
+        .expect("hdrs");
+        let req_hdr_sha = write_blob(&sdir, &req_hdrs);
+        let req_body = br#"{"ok":true}"#;
+        let req_body_sha = write_blob(&sdir, req_body);
+
+        let manifest = [
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 703,
+                artifact_id: 1,
+                creator_event_id: 1,
+                request_id: 0,
+                kind: ArtifactKind::JavaScript,
+                sha256: vm_sha.clone(),
+                byte_length: vm_script.len() as u64,
+                blob_rel_path: format!("blobs/{}/{vm_sha}.bin", &vm_sha[..2]),
+                deduplicated: false,
+                metadata: Some(json!({ "url": "https://cdn.example.test/vm.js" })),
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 703,
+                artifact_id: 2,
+                creator_event_id: 2,
+                request_id: 88,
+                kind: ArtifactKind::HttpRequestBody,
+                sha256: req_hdr_sha.clone(),
+                byte_length: req_hdrs.len() as u64,
+                blob_rel_path: format!("blobs/{}/{req_hdr_sha}.bin", &req_hdr_sha[..2]),
+                deduplicated: false,
+                metadata: None,
+            },
+            ArtifactManifestEntry {
+                schema: "foxtrace.artifact.v1".to_owned(),
+                session_id: 703,
+                artifact_id: 3,
+                creator_event_id: 3,
+                request_id: 88,
+                kind: ArtifactKind::HttpRequestBody,
+                sha256: req_body_sha.clone(),
+                byte_length: req_body.len() as u64,
+                blob_rel_path: format!("blobs/{}/{req_body_sha}.bin", &req_body_sha[..2]),
+                deduplicated: false,
+                metadata: None,
+            },
+        ];
+        fs::write(
+            sdir.join("manifest.jsonl"),
+            manifest
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write manifest");
+
+        let mut ev_req = base_event(
+            1,
+            EventCategory::Network,
+            EventType::RequestInitiated,
+            Some(r#"{"method":"POST","url":"https://api.example.test/v1/submit?sig=94&r=0.25"}"#),
+        );
+        ev_req.request_id = 88;
+        ev_req.invocation_id = 900;
+
+        let mut ev_hdr = base_event(2, EventCategory::Network, EventType::RequestHeaders, None);
+        ev_hdr.request_id = 88;
+        ev_hdr.artifact_id = 2;
+
+        let mut ev_body = base_event(3, EventCategory::Network, EventType::RequestBody, None);
+        ev_body.request_id = 88;
+        ev_body.artifact_id = 3;
+
+        let mut ev_stack = base_event(
+            4,
+            EventCategory::Network,
+            EventType::RequestInitiatorStack,
+            Some(r#"[{"function_name":"sendPayload","url":"https://cdn.example.test/vm.js","line":21,"column":5}]"#),
+        );
+        ev_stack.request_id = 88;
+
+        let mut ev_done = base_event(5, EventCategory::Network, EventType::RequestCompleted, None);
+        ev_done.request_id = 88;
+        ev_done.status_code = 200;
+
+        let mut ev_fp = base_event(
+            6,
+            EventCategory::Navigator,
+            EventType::PropertyRead,
+            Some(r#"{"op":"Navigator.userAgent","script":"https://cdn.example.test/vm.js"}"#),
+        );
+        ev_fp.site_id = 3;
+
+        let mut ev_vm1 = base_event(
+            7,
+            EventCategory::Vm,
+            EventType::JsDispatchObservation,
+            Some(&format!(
+                r#"{{"module_hash":"{vm_sha}","bytecode_offset":32,"arm_selector":1,"locals":{{"0":0,"1":1}}}}"#
+            )),
+        );
+        ev_vm1.invocation_id = 900;
+        ev_vm1.site_id = 1;
+
+        let mut ev_vm2 = base_event(
+            8,
+            EventCategory::Vm,
+            EventType::JsDispatchObservation,
+            Some(&format!(
+                r#"{{"module_hash":"{vm_sha}","bytecode_offset":32,"arm_selector":2,"locals":{{"0":1,"1":2}}}}"#
+            )),
+        );
+        ev_vm2.invocation_id = 900;
+        ev_vm2.site_id = 1;
+
+        fs::write(
+            sdir.join("events.jsonl"),
+            [ev_req, ev_hdr, ev_body, ev_stack, ev_done, ev_fp, ev_vm1, ev_vm2]
+                .iter()
+                .map(|e| serde_json::to_string(e).expect("json"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write events");
+
+        // Write verified .ftrec with real Firefox WP4 12-byte LE binary ExternalInput chunks
+        // (tag 1 = Date.now, tag 2 = Math.random, tag 3 = performance.now)
+        let hdr = RecordingFileHeader::new(703, 12, 1, RecordingMode::Complete, 5000);
+        let mut writer = FtrecWriter::create(&rec_dir.join(".tmp"), hdr, Some(1024 * 1024))
+            .expect("writer");
+        for (idx, (tag, val)) in [
+            (1u32, 1_766_728_555_000.0f64),
+            (2u32, 0.25f64),
+            (3u32, 12.75f64),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bin = [0u8; 12];
+            bin[..4].copy_from_slice(&tag.to_le_bytes());
+            bin[4..].copy_from_slice(&val.to_le_bytes());
+            let ch = RecordingChunkHeader::new(
+                RecordingChunkKind::ExternalInput,
+                12,
+                (idx as u64) + 1,
+                5010 + (idx as u64) * 10,
+                900,
+                tag,
+            );
+            writer.append_chunk(&ch, &bin).expect("append binary input");
+        }
+        writer
+            .finalize(&rec_dir.join("rec-p12-t1-000001.ftrec"))
+            .expect("finalize");
+
+        // 1. Direct lift_vm_dispatch_trace_for_session
+        let lift = lift_vm_dispatch_trace_for_session(
+            &sdir,
+            &LiftVmTraceRequest {
+                script_sha256: vm_sha.clone(),
+                invocation_id: Some(900),
+                site_id: Some(1),
+                mode: Some(VmLiftMode::Hybrid),
+                max_steps: Some(100),
+            },
+        )
+        .expect("lift trace");
+        assert!(lift.dispatchers_detected >= 1);
+        assert_eq!(lift.matched_observations, 2);
+        assert!(!lift.result.lifted_js.is_empty());
+        assert!(!lift.result.opcode_summaries.is_empty());
+        let parse_check = analyze_js(&lift.result.lifted_js, &DeobOptions::default())
+            .expect("lifted JS parses");
+        assert!(parse_check.parse_errors.is_empty());
+
+        // 2. Direct export_golden_vector_harness + path traversal / blobs guards
+        let bad_trav = export_golden_vector_harness(
+            &sdir,
+            session_id,
+            &ExportGoldenVectorRequest {
+                request_id: 88,
+                output_dir: "../escape".to_owned(),
+                deob_level: None,
+            },
+            None,
+        );
+        assert!(matches!(bad_trav, Err(ApiError::BadRequest(_))));
+
+        let bad_blobs = export_golden_vector_harness(
+            &sdir,
+            session_id,
+            &ExportGoldenVectorRequest {
+                request_id: 88,
+                output_dir: sdir.join("blobs").to_string_lossy().into_owned(),
+                deob_level: None,
+            },
+            None,
+        );
+        assert!(matches!(bad_blobs, Err(ApiError::BadRequest(_))));
+
+        let bad_recording = export_golden_vector_harness(
+            &sdir,
+            session_id,
+            &ExportGoldenVectorRequest {
+                request_id: 88,
+                output_dir: sdir.join("recording").join("sub").to_string_lossy().into_owned(),
+                deob_level: None,
+            },
+            None,
+        );
+        assert!(matches!(bad_recording, Err(ApiError::BadRequest(_))));
+        assert!(!sdir.join("recording").join("sub").exists());
+
+        let export_out_dir = tmp.path().join("golden_out");
+        let exported = export_golden_vector_harness(
+            &sdir,
+            session_id,
+            &ExportGoldenVectorRequest {
+                request_id: 88,
+                output_dir: export_out_dir.to_string_lossy().into_owned(),
+                deob_level: Some(DeobLevel::SafeAst),
+            },
+            None,
+        )
+        .expect("export golden vector");
+        assert!(exported.ok);
+        assert_eq!(exported.scripts_included, 1);
+        assert_eq!(exported.external_inputs_captured, 3);
+        assert_eq!(exported.fingerprint_operations_captured, 1);
+        assert_eq!(exported.expected_method, "POST");
+
+        let mjs_text = fs::read_to_string(&exported.harness_path).expect("read .mjs");
+        assert!(mjs_text.contains("https://api.example.test/v1/submit?sig=94&r=0.25"));
+        assert!(mjs_text.contains("createSeededEnv"));
+        assert!(mjs_text.contains("new Proxy(OrigDate"));
+        assert!(mjs_text.contains("WebAssembly"));
+        let mjs_parsed = analyze_js(&mjs_text, &DeobOptions { pretty_only: true, ..DeobOptions::default() })
+            .expect("parse generated .mjs");
+        assert!(
+            mjs_parsed.parse_errors.is_empty(),
+            "generated .mjs must be syntactically valid JS: {:?}",
+            mjs_parsed.parse_errors
+        );
+
+        let meta_val: Value =
+            serde_json::from_str(&fs::read_to_string(&exported.meta_path).expect("read meta"))
+                .expect("meta json");
+        assert_eq!(meta_val["schema"], "foxtrace.golden_vector.v1");
+        assert_eq!(meta_val["replay_seeds"]["date_now"][0], 1_766_728_555_000.0);
+        assert_eq!(meta_val["replay_seeds"]["math_random"][0], 0.25);
+        assert_eq!(meta_val["replay_seeds"]["performance_now"][0], 12.75);
+
+        // 3. HTTP routes: POST /api/sessions/{id}/vm/lift-trace & /export/golden-vector
+        let supervisor = SessionSupervisor::new(SupervisorConfig {
+            sessions_dir: sessions_dir.clone(),
+            bin_dir: tmp.path().join("bin"),
+            browser_exe: tmp.path().join("bin").join("foxtrace.exe"),
+        });
+        let state = Arc::new(AppState {
+            sessions_dir,
+            bearer_token: "test-bearer-m7-0123456789".to_owned(),
+            supervisor,
+            deob_exe: None,
+            backend_rules: load_rules(None).expect("load rules"),
+        });
+        let app = build_router(Arc::clone(&state));
+        let tok = Some(state.bearer_token.as_str());
+
+        let (st, lift_http) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/sessions/{session_id}/vm/lift-trace"),
+            tok,
+            Some(json!({ "script_sha256": vm_sha, "mode": "hybrid" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(lift_http["matched_observations"], 2);
+
+        let (st, gv_http) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/sessions/{session_id}/export/golden-vector"),
+            tok,
+            Some(json!({ "request_id": 88, "output_dir": "gv_http_out" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(gv_http["ok"], true);
     }
 }
